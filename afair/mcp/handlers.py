@@ -689,20 +689,47 @@ def _recent_canonical_context(db: Any, window: int) -> set[str]:
     if cached_key == new_key and cached_value is not None:
         return cached_value
 
-    rows = db.execute(
+    # Deliberately two statements, not one join with a subquery.
+    #
+    # The single-statement form (a JOIN whose WHERE carries an
+    # "id IN (SELECT ... ORDER BY created_at DESC LIMIT ?)") makes
+    # SQLite plan the LIMIT subquery as a LIST SUBQUERY and drive the
+    # join from entity_mentions:
+    #
+    #     SCAN em USING COVERING INDEX ... / SCAN e / LIST SUBQUERY 1
+    #
+    # so every entity_mentions row is matched against the whole events
+    # table. On a real vault (17.8k mentions, 2.8k events) that is ~50M
+    # row comparisons, each page decrypted by SQLCipher: measured
+    # 17.0-19.4 s per recall, on the hot path, for a set that is usually
+    # empty (the canonicalizer lags behind the newest events).
+    #
+    # Resolving the window first turns the second statement into a plain
+    # indexed lookup over at most `window` ids. Measured against the same
+    # vault: 0.095 s instead of 17.03 s, identical result.
+    recent_rows = db.execute(
         """
-        SELECT DISTINCT em.entity_id
-        FROM entity_mentions em
-        JOIN events e ON e.id = em.event_id
-        WHERE e.kind IN ('remember', 'observe')
-          AND e.id IN (
-              SELECT id FROM events
-              WHERE kind IN ('remember', 'observe')
-              ORDER BY created_at DESC
-              LIMIT ?
-          )
+        SELECT id FROM events
+        WHERE kind IN ('remember', 'observe')
+        ORDER BY created_at DESC
+        LIMIT ?
         """,
         (window,),
+    ).fetchall()
+    recent_ids = [r["id"] for r in recent_rows]
+    if not recent_ids:
+        _canonical_context_cache.key = new_key
+        _canonical_context_cache.value = set()
+        return set()
+
+    platzhalter = ",".join("?" * len(recent_ids))
+    rows = db.execute(
+        f"""
+        SELECT DISTINCT entity_id
+        FROM entity_mentions
+        WHERE event_id IN ({platzhalter})
+        """,
+        recent_ids,
     ).fetchall()
     raw_ids = [r["entity_id"] for r in rows]
     if not raw_ids:
