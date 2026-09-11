@@ -215,7 +215,11 @@ def call_tool(
         msg = f"tool arguments must be a JSON object, got {type(data).__name__}"
         raise LLMResponseError(msg)
 
-    data = _repair_tool_markup_leak(data)
+    schema_keys = tool_schema.get("properties")
+    data = _repair_tool_markup_leak(
+        data,
+        allowed_keys=frozenset(schema_keys) if isinstance(schema_keys, dict) else None,
+    )
     return LLMResult(data=data, model=model, raw=raw_args)
 
 
@@ -235,45 +239,86 @@ def call_tool(
 # ``<parameter>`` fragments into their own (still-unset) keys.
 
 _MARKUP_PARAM_RE = re.compile(r'<(?:\w+:)?parameter\s+name="([\w.-]+)"\s*>\s*([^<]*)')
-_MARKUP_CLOSING_RE = re.compile(r"</(?:\w+:)?[\w.-]+>")
+_MARKUP_PARAM_OPEN_RE = re.compile(r'<(?:\w+:)?parameter\s+name="[\w.-]+"\s*>')
+_MARKUP_FRAME_RE = re.compile(r"</(?:\w+:)?(?:parameter|invoke|function_calls?)>")
 
 
-def _looks_markup_contaminated(key: str, value: str) -> bool:
-    """True when a string argument carries leaked tool-call markup.
+def _markup_leak_start(key: str, value: str) -> int | None:
+    """Index where leaked tool-call markup begins, or ``None`` when clean.
 
-    Deliberately narrow to keep false positives near zero on values that
-    legitimately quote user HTML/XML: only the field's OWN closing tag, a
-    ``</parameter>``/``</invoke>`` frame tag, or an opening
-    ``<parameter name="...">`` fragment count as contamination.
+    Detection and cut share this ONE marker. That matters: an earlier version
+    detected on the field's own closing tag but then cut at the first
+    ``</anything>``, so a value quoting user HTML lost everything after its
+    first inner tag (``'wrote <b>bold</b> notes'`` → ``'wrote <b>bold'``).
+
+    Three signatures count as leaked markup:
+
+    - an opening ``<parameter name="...">`` fragment — unambiguous tool markup;
+    - a ``</parameter>`` / ``</invoke>`` / ``</function_calls>`` frame tag;
+    - the field's OWN closing tag, but **only** when a tool frame follows it.
+
+    The last condition is the correction (11.09.2026, Abnahmebefund P1 von
+    Claude Fable 5.1). Treating ``</{key}>`` as contamination on its own
+    truncates legitimate content whenever a free-text field quotes a feed or
+    document that happens to use the field's name as an element: a ``summary``
+    citing Atom (``</summary>``), a ``title`` citing HTML, a ``label`` or
+    ``description`` citing RSS. Those fields are free text by design, so the
+    false positive was silent data loss.
+
+    Requiring the following frame costs nothing in practice. Measured against
+    the real production damage in Michael's vault (11.09.2026, all 82 polluted
+    ``event_temporal.closure_state`` rows): 22 are followed by ``<parameter``,
+    60 by a frame tag, **0 end at the own closing tag**. The narrower rule
+    still catches 82 of 82.
+
+    A value that ends exactly at its own closing tag is therefore NOT repaired
+    here. For the structured columns that is harmless — the temporal worker's
+    whitelist and ISO checks reject such a value anyway (defense in depth) —
+    and for free text a trailing ``</summary>`` is cosmetic junk, which is
+    strictly better than losing the text before it.
     """
-    if _MARKUP_PARAM_RE.search(value):
-        return True
-    return bool(
-        re.search(
-            rf"</(?:\w+:)?(?:{re.escape(key)}|parameter|invoke|function_calls?)>",
-            value,
-        )
-    )
+    marks = [
+        m.start()
+        for m in (_MARKUP_PARAM_OPEN_RE.search(value), _MARKUP_FRAME_RE.search(value))
+        if m is not None
+    ]
+    own_tag = re.compile(rf"</(?:\w+:)?{re.escape(key)}>")
+    for m in own_tag.finditer(value):
+        rest = value[m.end() :].lstrip()
+        if _MARKUP_PARAM_OPEN_RE.match(rest) or _MARKUP_FRAME_RE.match(rest):
+            marks.append(m.start())
+            break
+    return min(marks) if marks else None
 
 
-def _repair_tool_markup_leak(data: dict[str, Any]) -> dict[str, Any]:
+def _repair_tool_markup_leak(
+    data: dict[str, Any], *, allowed_keys: frozenset[str] | None = None
+) -> dict[str, Any]:
     """Strip leaked tool-call markup from string arguments (in place).
 
-    For each contaminated value: keep the clean prefix (before the first
-    markup marker), then recover any swallowed ``<parameter name="X">value``
+    For each contaminated value: keep the clean prefix (before the markup
+    marker), then recover any swallowed ``<parameter name="X">value``
     fragments into their own keys — but only where that key is still unset,
     so a well-formed sibling value is never overwritten.
+
+    ``allowed_keys`` restricts re-homing to the tool schema's own properties
+    (Abnahmebefund P2, 11.09.2026). Without it, a value that merely *quotes*
+    ``<parameter name="x">y</parameter>`` could invent a sibling key the tool
+    never declared. ``call_tool`` passes the schema's properties; callers that
+    omit it keep the old, unrestricted behaviour.
     """
     for key in list(data.keys()):
         value = data[key]
-        if not isinstance(value, str) or not _looks_markup_contaminated(key, value):
+        if not isinstance(value, str):
             continue
-        cut = _MARKUP_CLOSING_RE.search(value)
-        param = _MARKUP_PARAM_RE.search(value)
-        cut_at = min(m.start() for m in (cut, param) if m is not None)
+        cut_at = _markup_leak_start(key, value)
+        if cut_at is None:
+            continue
         clean = value[:cut_at].strip()
         data[key] = clean if clean else None
         for name, fragment in _MARKUP_PARAM_RE.findall(value):
+            if allowed_keys is not None and name not in allowed_keys:
+                continue
             if data.get(name) in (None, ""):
                 recovered = fragment.strip()
                 data[name] = recovered if recovered else None

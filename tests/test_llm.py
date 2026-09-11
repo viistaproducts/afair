@@ -24,6 +24,22 @@ SCHEMA = {
     "required": ["name", "value"],
 }
 
+TEMPORAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "temporal_class": {"type": "string"},
+        "confidence": {"type": "number"},
+        "event_time": {"type": "string"},
+        "relevance_horizon": {"type": "string"},
+        "recurrence_rule": {"type": "string"},
+        "closure_state": {"type": "string"},
+    },
+    "required": ["temporal_class", "confidence"],
+}
+"""Shape the temporal worker really sends. Needed because ``call_tool`` now
+restricts markup re-homing to the schema's own properties: a generic schema
+would (correctly) refuse to invent ``relevance_horizon``."""
+
 
 def _make_response(tool_args: str | dict[str, Any], tool_name: str = "do_thing") -> object:
     """Build a litellm-shaped response object with a single tool_call.
@@ -333,7 +349,7 @@ def test_call_tool_repairs_markup_leaked_arguments(monkeypatch: pytest.MonkeyPat
         user="usr",
         tool_name="do_thing",
         tool_description="desc",
-        tool_schema=SCHEMA,
+        tool_schema=TEMPORAL_SCHEMA,
     )
     assert result.data["closure_state"] == "open"
     assert result.data["relevance_horizon"] == "2026-07-27T08:36:25Z"
@@ -392,3 +408,79 @@ def test_repair_handles_namespaced_parameter_tags() -> None:
     repaired = llm._repair_tool_markup_leak(data)
     assert repaired["closure_state"] == "open"
     assert repaired["relevance_horizon"] == "2026-07-27"
+
+
+# ── Abnahmebefunde P1/P2 vom 11.09.2026 (Claude Fable 5.1) ──────────────────
+
+
+def test_repair_keeps_free_text_that_quotes_its_own_tag_name() -> None:
+    """P1: ein Freitextfeld, das ein Dokument mit gleichnamigem Element zitiert,
+    darf NICHT abgeschnitten werden.
+
+    Vorher galt ``</{key}>`` allein als Verschmutzung. Ein ``summary``, das
+    einen Atom-Feed zitiert, verlor damit alles ab ``</summary>`` — stiller
+    Datenverlust in genau den Feldern, die per Entwurf Freitext sind.
+    """
+    data = {
+        "summary": "Der Feed sagt <summary>Hallo Welt</summary> und endet hier.",
+        "title": "Seite <title>Startseite</title> geprueft",
+        "description": "RSS: <description>Angebot</description> uebernommen",
+        "label": "Feld <label>Name</label> umbenannt",
+    }
+    assert llm._repair_tool_markup_leak(dict(data)) == data
+
+
+def test_repair_still_catches_the_measured_production_shapes() -> None:
+    """Gegenprobe zu P1: die Verengung darf die echten Faelle nicht verlieren.
+
+    Gemessen am 11.09.2026 ueber alle 82 verschmutzten
+    ``event_temporal.closure_state``-Zeilen in Michaels Vault: auf das eigene
+    Closing-Tag folgt in 22 Faellen ``<parameter``, in 60 ein Rahmen-Tag,
+    in 0 das Stringende. Beide Formen muessen repariert werden.
+    """
+    mit_parameter = {
+        "closure_state": 'open</closure_state>\n<parameter name="relevance_horizon">2026-07-27'
+    }
+    geheilt = llm._repair_tool_markup_leak(mit_parameter)
+    assert geheilt["closure_state"] == "open"
+    assert geheilt["relevance_horizon"] == "2026-07-27"
+
+    mit_rahmen = {"closure_state": "fulfilled</closure_state>\n</parameter>"}
+    assert llm._repair_tool_markup_leak(mit_rahmen)["closure_state"] == "fulfilled"
+
+    nur_rahmen = {"reason": "weil</invoke>"}
+    assert llm._repair_tool_markup_leak(nur_rahmen)["reason"] == "weil"
+
+
+def test_repair_cuts_at_the_leak_not_at_the_first_inner_tag() -> None:
+    """P2: Erkennung und Schnitt muessen dieselbe Marke benutzen.
+
+    Vorher wurde nach erkannter Verschmutzung am ersten BELIEBIGEN Closing-Tag
+    geschnitten, also mitten im legitimen Zitat.
+    """
+    data = {
+        "summary": (
+            'user wrote <b>bold</b> notes here</summary>\n<parameter name="reason">weil</parameter>'
+        ),
+        "reason": None,
+    }
+    geheilt = llm._repair_tool_markup_leak(data)
+    assert geheilt["summary"] == "user wrote <b>bold</b> notes here"
+    assert geheilt["reason"] == "weil"
+
+
+def test_repair_rehomes_only_into_declared_schema_keys() -> None:
+    """P2: ein zitiertes ``<parameter>``-Fragment darf keinen Schluessel
+    erfinden, den das Werkzeug nie deklariert hat."""
+    nutzlast = {
+        "summary": 'x</summary>\n<parameter name="erfunden">boese</parameter>',
+    }
+    eng = llm._repair_tool_markup_leak(
+        dict(nutzlast), allowed_keys=frozenset({"summary", "reason"})
+    )
+    assert eng["summary"] == "x"
+    assert "erfunden" not in eng
+
+    # Ohne Angabe bleibt das alte, unbeschraenkte Verhalten.
+    offen = llm._repair_tool_markup_leak(dict(nutzlast))
+    assert offen["erfunden"] == "boese"
