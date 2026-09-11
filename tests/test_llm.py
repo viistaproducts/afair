@@ -434,9 +434,9 @@ def test_repair_still_catches_the_measured_production_shapes() -> None:
     """Gegenprobe zu P1: die Verengung darf die echten Faelle nicht verlieren.
 
     Gemessen am 11.09.2026 ueber alle 82 verschmutzten
-    ``event_temporal.closure_state``-Zeilen in Michaels Vault: auf das eigene
-    Closing-Tag folgt in 22 Faellen ``<parameter``, in 60 ein Rahmen-Tag,
-    in 0 das Stringende. Beide Formen muessen repariert werden.
+    ``event_temporal.closure_state``-Zeilen eines echten Betreiber-Vaults: auf
+    das eigene Closing-Tag folgt in 22 Faellen ``<parameter``, in 60 ein
+    Rahmen-Tag, in 0 das Stringende. Beide Formen muessen repariert werden.
     """
     mit_parameter = {
         "closure_state": 'open</closure_state>\n<parameter name="relevance_horizon">2026-07-27'

@@ -265,11 +265,12 @@ def _markup_leak_start(key: str, value: str) -> int | None:
     ``description`` citing RSS. Those fields are free text by design, so the
     false positive was silent data loss.
 
-    Requiring the following frame costs nothing in practice. Measured against
-    the real production damage in Michael's vault (11.09.2026, all 82 polluted
-    ``event_temporal.closure_state`` rows): 22 are followed by ``<parameter``,
-    60 by a frame tag, **0 end at the own closing tag**. The narrower rule
-    still catches 82 of 82.
+    Requiring the following frame costs nothing in practice. Measured
+    (2026-09-11) against every polluted ``event_temporal.closure_state`` row in
+    a real operator vault — 82 of them, all from one week in July when the
+    faulty bridge was live: 22 are followed by ``<parameter``, 60 by a frame
+    tag, **0 end at the own closing tag**. The narrower rule still catches all
+    82.
 
     A value that ends exactly at its own closing tag is therefore NOT repaired
     here. For the structured columns that is harmless — the temporal worker's
