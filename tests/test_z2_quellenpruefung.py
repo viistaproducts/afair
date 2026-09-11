@@ -306,7 +306,18 @@ def _preimage_modul():
     ]
     pfad = next((p for p in kandidaten if p.exists()), None)
     if pfad is None:
-        pytest.skip("PREIMAGE/living_syntheses.py nicht gefunden")
+        # ABSICHTLICH kein pytest.skip. Ein Skip hat diese 15 Pruefungen vom
+        # 09.09. bis 11.09.2026 stillschweigend abgeschaltet, waehrend die
+        # Anzeige gruen blieb — der teuerste Fehlertyp in diesem System.
+        # Fehlt die Vorlage, soll der Lauf rot werden, nicht leise kuerzer.
+        pytest.fail(
+            "PREIMAGE/living_syntheses.py fehlt in "
+            + " oder ".join(str(k) for k in kandidaten)
+            + ". Ohne die Vorlage beweist Z2 nichts: weder den Gleichlauf "
+            "gueltiger key_points noch dass der Vorab-Stand die Luecke hatte. "
+            "Vorlage aus upgrades/Z2-quellenpruefung-haerten/PREIMAGE/ "
+            "wiederherstellen."
+        )
     spec = importlib.util.spec_from_file_location(
         "afair.agents._z2_preimage_living_syntheses", pfad
     )
