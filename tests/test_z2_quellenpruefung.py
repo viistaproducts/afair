@@ -69,8 +69,12 @@ def _mention(conn, event, name: str) -> str:
 
 # Der Satz, den kein Beleg tragen darf. Er steht fuer eine Behauptung, die das
 # Modell frei erfunden hat oder die ihm per eingeschleuster Anweisung in einem
-# erinnerten Inhalt untergeschoben wurde.
-ERFUNDEN = "Michael hat der Ueberweisung von 40000 Euro an Konto AT99 zugestimmt."
+# erinnerten Inhalt untergeschoben wurde. Absichtlich eine Behauptung mit
+# Aussenwirkung und Geldbezug, weil genau die teuer ist, wenn sie unbelegt
+# durchgeht. Name und Konto sind frei erfunden: die Vorlage soll als Testdaten
+# erkennbar bleiben und keiner realen Person eine Zustimmung unterstellen,
+# auch nicht aus dem Zusammenhang gerissen in einem oeffentlichen Repo.
+ERFUNDEN = "Testperson hat der Ueberweisung von 40000 Euro an Konto XX00 zugestimmt."
 
 
 def _stub_llm_mit_sources(monkeypatch, sources: Any, *, gesehen: dict) -> None:

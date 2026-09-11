@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 BRUECKE_TZ = ZoneInfo("Europe/Vienna")
-"""Zeitzone des Hosts, auf dem die Abo-Bruecke laeuft (jarvis-mini)."""
+"""Zeitzone des Hosts, auf dem die Abo-Bruecke laeuft."""
 
 
 # ── Testdoppel fuer den /health-Abruf ────────────────────────────────────
