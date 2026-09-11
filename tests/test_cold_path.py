@@ -329,7 +329,7 @@ def test_malformed_override_never_blocks_startup(
 
 
 # ── Runtime control file (switch without restart) ────────────────────────────
-# The point of the control file is that Michael's Jarvis dashboard can retune
+# The point of the control file is that the operator's dashboard can retune
 # or park the swarm WITHOUT a container restart, because a restart resets every
 # last_run tracker and makes all workers fire at once (measured: 0.28 USD in
 # 3 minutes on 2026-07-26). These tests pin exactly that property.
@@ -562,7 +562,7 @@ def test_batch_runs_everything_when_nothing_changes(
 
 # ── Sonnet-Eskalation als Laufzeit-Schalter ──────────────────────────────────
 # Die Eskalation (ein zweiter, teurerer Anlauf bei unsicherer Namenszuordnung)
-# war auf Michaels Vault 40% der Tageskosten bei 11% der Aufrufe. Sie haengt
+# war auf dem Vault des Betreibers 40% der Tageskosten bei 11% der Aufrufe. Sie haengt
 # jetzt an der Steuerdatei, damit sie fuer einen gezielten Tiefenlauf wieder
 # eingeschaltet werden kann, ohne den Container anzufassen.
 

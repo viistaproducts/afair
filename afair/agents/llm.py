@@ -28,7 +28,7 @@ import structlog
 
 log = structlog.get_logger(__name__)
 
-# ── Kosten-Wächter (lokaler Self-Host-Patch, Michael 2026-07-20) ────────────────
+# ── Kosten-Wächter (lokaler Self-Host-Patch, Betreiber 2026-07-20) ────────────────
 # Schreibt je bezahltem API-Call die von litellm berechneten $-Kosten in eine
 # host-sichtbare JSONL. Lokale Modelle (ollama/*) kosten 0 und werden übersprungen.
 # Ziel: nie wieder still Guthaben verbrennen — ein Wächter-Job liest diese Datei.

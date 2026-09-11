@@ -623,11 +623,11 @@ def test_intent_predicate_edge_scores_below_expiry_floor(
     mentions the derived confidence lands under 0.5."""
     _ev, _subj, _obj, edge = _seed_edge(
         db,
-        text="Michael wants to install components on jarvis-mini",
+        text="Operator wants to install components on the home server",
         predicate="wants to install components on",
         extraction_confidence=0.9,
-        subject_name="Michael",
-        object_name="jarvis-mini",
+        subject_name="Operator",
+        object_name="home server",
     )
     EdgeConfidenceScorer().run(db, settings)
     score = latest_edge_scores_batch(db, [edge.id])[edge.id]

@@ -68,12 +68,12 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 
-# ── Takt-Steuerung (lokaler Self-Host-Patch, Michael 2026-07-26) ───────────────
+# ── Takt-Steuerung (lokaler Self-Host-Patch, Betreiber 2026-07-26) ───────────────
 # Hintergrund: die Default-Takte sind fuer eine gehostete Instanz mit
 # Anthropic-Budget ausgelegt. Auf dem Mac Mini erzeugte vor allem der
 # entity_canonicalizer (alle 120s, eskaliert intern auf Sonnet) einen
 # Dauerstrom bezahlter Calls — gemessen ~45-75 EUR/Monat, ohne dass die
-# Arbeit mit Michaels tatsaechlicher Nutzung skaliert haette.
+# Arbeit mit der tatsaechlichen Nutzung des Betreibers skaliert haette.
 #
 # Statt 17 Agent-Dateien zu patchen (die bei jedem Upstream-Update
 # kollidieren wuerden) haengt der Takt jetzt an einer Env-Zeile:
@@ -156,7 +156,7 @@ def _apply_interval_overrides(workers: list[ColdPathWorker], overrides: dict[str
 # nicht von aussen aendern — jede Umstellung braeuchte einen Container-Neustart.
 # Und ein Neustart ist teuer: _last_run steht danach fuer jeden Worker auf
 # -inf, also feuern beim ersten Poll ALLE gleichzeitig. Gemessen am 26.07.2026
-# waren das 0,28 USD in 3 Minuten. Bei einem Schalter, den Michael mehrmals am
+# waren das 0,28 USD in 3 Minuten. Bei einem Schalter, den der Betreiber mehrmals am
 # Tag umlegen koennen soll, kostet das Umschalten mehr als der Betrieb.
 #
 # Deshalb: der Scheduler prueft bei JEDEM Poll die mtime einer JSON-Datei und

@@ -187,7 +187,7 @@ def test_frozen_contract_requires_exactly_twenty_questions(tmp_path: Path) -> No
 
 def test_frozen_contract_rejects_nonopaque_ids(tmp_path: Path) -> None:
     gold = tmp_path / "gold.json"
-    question = {"s": "S", "m": "M", "o": "O", "gold1": "Michael", "gold2": GOLD_2}
+    question = {"s": "S", "m": "M", "o": "O", "gold1": "Operator", "gold2": GOLD_2}
     gold.write_text(json.dumps({"multihop": [question] * 20}))
     with pytest.raises(TraceError, match="non-opaque"):
         load_questions(gold)
@@ -227,7 +227,7 @@ def test_report_rejects_content_fields_and_never_overwrites(tmp_path: Path) -> N
 
 def test_report_rejects_arbitrary_strings_and_nonopaque_ids() -> None:
     with pytest.raises(TraceError, match="non-opaque string"):
-        _assert_redacted({"schema": TRACE_SCHEMA, "note": "Michael"})
+        _assert_redacted({"schema": TRACE_SCHEMA, "note": "Operator"})
     with pytest.raises(TraceError, match="non-opaque string"):
         _assert_redacted({"gold_event_id": "human-readable"})
     _assert_redacted({"retrieval_mode": RETRIEVAL_MODE})

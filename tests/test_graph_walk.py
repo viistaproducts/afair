@@ -560,13 +560,13 @@ class TestHubSuppression:
         g.event("seed")
         g.event("hub_home")
         g.entity("Seedling", on="seed")
-        g.entity("Michael", on="hub_home")
-        g.edge("Seedling", "knows", "Michael", on="seed")
+        g.entity("Operator", on="hub_home")
+        g.edge("Seedling", "knows", "Operator", on="seed")
         # Give the hub a large neighbourhood, each with its own event.
         for i in range(8):
             g.event(f"far{i}")
             g.entity(f"Far{i}", on=f"far{i}")
-            g.edge("Michael", "knows", f"Far{i}", on="hub_home")
+            g.edge("Operator", "knows", f"Far{i}", on="hub_home")
 
         limits = replace(DEFAULT_LIMITS, hub_degree_max=3)
         found, stats = walk_from_events(db, [g.events["seed"]], limits=limits)

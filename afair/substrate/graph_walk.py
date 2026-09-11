@@ -3,7 +3,7 @@
 The entity graph has always been built and served, but never *searched*: it
 rides along as a per-hit overlay on events that some other retrieval arm had
 already found. A question whose answer sits one relation away from the words
-the user typed ("who else works on the thing Michael builds with the colleague
+the user typed ("who else works on the thing the operator builds with the colleague
 from vkb") therefore came back empty, because no arm of recall ever followed an
 edge.
 

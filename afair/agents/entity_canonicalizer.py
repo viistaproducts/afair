@@ -1569,7 +1569,7 @@ def _sonnet_for(haiku_model: str) -> str | None:
     Claude 4.X family).
 
     Returns None as well when escalation is switched off (see
-    ``escalation_enabled``). Self-host addition 2026-07-27: on Michael's
+    ``escalation_enabled``). Self-host addition 2026-07-27: on the operator's
     vault the escalation was 40% of the daily API spend while accounting
     for only 11% of the calls — every uncertain name match cost a second,
     3x pricier round trip. The first Haiku verdict still stands, and a
