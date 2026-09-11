@@ -33,8 +33,9 @@ from ..substrate.events import Event, read_event_by_hash, write_event
 from .binder import BINDER_PRODUCED_BY
 from .cold_path import ColdPathWorker
 from .conflict_resolver import read_conflicts_batch
+from .extraction_retry import provider_in_cooldown
 from .invalidation import INVALIDATE_KIND, write_invalidation
-from .llm import LLMError, call_tool
+from .llm import LLMError, LLMRateLimit, call_tool
 from .untrusted import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from .verdicts import is_unresolved_conflict
 
@@ -218,6 +219,7 @@ class LivingSynthesisWorker(ColdPathWorker):
             "retired": 0,
             "reconciled": 0,
             "capped": False,
+            "provider_deferred": False,
         }
         events = _eligible_events(conn)
         candidates = _discover_candidates(conn, events)
@@ -256,6 +258,17 @@ class LivingSynthesisWorker(ColdPathWorker):
                 continue
 
             source_events = _candidate_events(events, candidate)
+            # A closed provider/resource gate is operational backpressure, not
+            # a synthesis failure. Check before every model call and abort the
+            # cycle on the first denial so no later candidate spends resources.
+            if provider_in_cooldown():
+                stats["provider_deferred"] = True
+                log.info(
+                    "living_syntheses.provider_deferred",
+                    cluster_id=candidate.cluster_id,
+                    model=model,
+                )
+                break
             try:
                 synthesis = _synthesize(
                     conn,
@@ -263,6 +276,18 @@ class LivingSynthesisWorker(ColdPathWorker):
                     model=model,
                     api_key=api_key,
                 )
+            except LLMRateLimit as exc:
+                # The admission state can change after preflight. Treat the
+                # provider's race-time denial as backpressure and stop before
+                # trying another cluster; it is not a synthesis error.
+                stats["provider_deferred"] = True
+                log.info(
+                    "living_syntheses.provider_deferred",
+                    cluster_id=candidate.cluster_id,
+                    model=model,
+                    error=str(exc),
+                )
+                break
             except LLMError as exc:
                 stats["llm_errors"] += 1
                 log.warning(
@@ -297,7 +322,8 @@ class LivingSynthesisWorker(ColdPathWorker):
                 f"candidates={stats['candidates']} written={stats['written']} "
                 f"unchanged={stats['skipped_unchanged']} errors={stats['llm_errors']} "
                 f"retired={stats['retired']} reconciled={stats['reconciled']} "
-                f"capped={stats['capped']}"
+                f"capped={stats['capped']} "
+                f"provider_deferred={stats['provider_deferred']}"
             ),
         )
         return stats
@@ -669,6 +695,44 @@ def _event_content(event: Event) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key not in {"data_b64", "blob_hash"}}
 
 
+def _cited_hashes(sources: Any, events: list[Event]) -> list[str]:
+    """Resolve model-supplied source numbers to content hashes, in order.
+
+    The model returns 1-based positions into the record list it was shown.
+    Only a plain ``int`` in range may become a citation, and the check is
+    ``type(source) is int`` rather than ``isinstance``: in Python ``bool`` is a
+    subclass of ``int`` and ``True == 1``, so a JSON ``true`` passed the former
+    ``isinstance`` guard and resolved to ``events[0]``. That bound the real
+    content hash of an existing record to a claim the model wrote freely --
+    possibly steered by an instruction embedded in remembered content. A false
+    citation is worse than none: it makes an ungrounded claim look audited,
+    which is exactly what the citation requirement above exists to prevent.
+
+    ``type(... ) is int`` also rejects every other look-alike a JSON parser or a
+    sloppy model can produce (``1.0``, ``"1"``, ``[1]``, ``None``, ``Decimal``)
+    while accepting every integer a JSON parser can actually yield.
+
+    ``sources`` that is not a list is treated as no sources at all. It used to
+    be iterated directly in ``_resolve_conflict_notes``, so a scalar (``1``,
+    ``true``) raised ``TypeError`` mid-cycle instead of being ignored.
+
+    Duplicates collapse to the first occurrence and order is preserved, which is
+    what both callers did before.
+    """
+    if not isinstance(sources, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for source in sources:
+        if type(source) is not int or source < 1 or source > len(events):
+            continue
+        source_hash = events[source - 1].content_hash
+        if source_hash not in seen:
+            seen.add(source_hash)
+            out.append(source_hash)
+    return out
+
+
 def _resolve_key_points(raw: Any, events: list[Event]) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
@@ -679,17 +743,7 @@ def _resolve_key_points(raw: Any, events: list[Event]) -> list[dict[str, Any]]:
         point = _clean_model_text(item.get("point"))
         if not point:
             continue
-        citations: list[str] = []
-        seen: set[str] = set()
-        sources = item.get("sources", [])
-        if isinstance(sources, list):
-            for source in sources:
-                if not isinstance(source, int) or source < 1 or source > len(events):
-                    continue
-                source_hash = events[source - 1].content_hash
-                if source_hash not in seen:
-                    seen.add(source_hash)
-                    citations.append(source_hash)
+        citations = _cited_hashes(item.get("sources", []), events)
         mode = item.get("mode")
         if mode not in {"fact", "inference", "uncertain"}:
             mode = "fact"
@@ -715,12 +769,9 @@ def _resolve_conflict_notes(raw: Any, events: list[Event]) -> list[dict[str, Any
         note = _clean_model_text(item.get("note"))
         if not note:
             continue
-        citations: list[str] = []
-        for source in item.get("sources", []):
-            if isinstance(source, int) and 1 <= source <= len(events):
-                citations.append(events[source - 1].content_hash)
+        citations = _cited_hashes(item.get("sources", []), events)
         if citations:
-            out.append({"note": note, "citations": list(dict.fromkeys(citations))})
+            out.append({"note": note, "citations": citations})
     return out
 
 

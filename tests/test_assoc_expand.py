@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from afair.mcp.assoc_expand import (
+    MAX_TIER1_EDGE_SCAN_PER_ENTITY,
     _query_entity_names,
+    _tier1_edge_rows,
     events_via_chain,
 )
 from afair.substrate import open_db, write_event
@@ -105,6 +107,96 @@ def test_chain_uses_hard_edges_without_sidecar(vault) -> None:
     db.commit()
     got = [e.id for e in events_via_chain(db, tmp_path, "Alpha Gamma")]
     assert ev1.id in got and ev2.id in got  # both legs of the bridge
+
+
+def test_chain_respects_edge_invalidation_and_historical_as_of(vault) -> None:
+    tmp_path, db, ev1, ev2, ev3 = vault
+    for eid, s, o, src in (("ed1", "en-a", "en-b", ev1.id),
+                           ("ed2", "en-g", "en-b", ev2.id)):
+        db.execute(
+            """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
+               valid_from, discovered_at, discovered_by, source_event_id,
+               confidence) VALUES (?, ?, 'works_with', ?,
+               '2026-08-01T00:00:00+00:00', '2026-08-01T00:00:00+00:00',
+               'test', ?, 0.9)""",
+            (eid, s, o, src),
+        )
+    db.execute(
+        """INSERT INTO edge_invalidations
+           (id, edge_id, invalidated_at, invalidated_by, reason, source_event_id)
+           VALUES ('inv-ed2', 'ed2', '2026-08-10T00:00:00+00:00',
+                   'test', 'superseded', ?)""",
+        (ev3.id,),
+    )
+    db.commit()
+
+    assert events_via_chain(db, tmp_path, "Alpha Gamma") == []
+    # ``as_of`` is a world-time lens. Knowledge-time invalidations remain
+    # authoritative and must never resurrect a retired relation.
+    assert events_via_chain(
+        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
+    ) == []
+
+
+def test_chain_as_of_excludes_future_world_time_edges(vault) -> None:
+    tmp_path, db, ev1, ev2, _ev3 = vault
+    for eid, s, o, src in (("future1", "en-a", "en-b", ev1.id),
+                           ("future2", "en-g", "en-b", ev2.id)):
+        db.execute(
+            """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
+               valid_from, discovered_at, discovered_by, source_event_id,
+               confidence) VALUES (?, ?, 'works_with', ?,
+               '2026-09-01T00:00:00+00:00', '2026-08-01T00:00:00+00:00',
+               'test', ?, 0.9)""",
+            (eid, s, o, src),
+        )
+    db.commit()
+
+    assert events_via_chain(
+        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
+    ) == []
+
+
+def test_chain_as_of_uses_world_valid_edge_learned_later(vault) -> None:
+    """Discovery time must not turn the world-time lens into a knowledge lens."""
+    tmp_path, db, ev1, ev2, _ev3 = vault
+    for eid, s, o, src in (("later1", "en-a", "en-b", ev1.id),
+                           ("later2", "en-g", "en-b", ev2.id)):
+        db.execute(
+            """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
+               valid_from, discovered_at, discovered_by, source_event_id,
+               confidence) VALUES (?, ?, 'works_with', ?,
+               '2026-08-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00',
+               'test', ?, 0.9)""",
+            (eid, s, o, src),
+        )
+    db.commit()
+
+    historical = events_via_chain(
+        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
+    )
+    assert {event.id for event in historical} >= {ev1.id, ev2.id}
+
+
+def test_tier1_hub_scan_is_bounded_and_deterministic(vault) -> None:
+    _tmp_path, db, ev1, _ev2, _ev3 = vault
+    total = MAX_TIER1_EDGE_SCAN_PER_ENTITY + 20
+    for index in range(total):
+        db.execute(
+            """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
+               valid_from, discovered_at, discovered_by, source_event_id,
+               confidence) VALUES (?, 'en-a', ?, 'en-x',
+               '2026-08-01T00:00:00+00:00', '2026-08-01T00:00:00+00:00',
+               'test', ?, 0.9)""",
+            (f"hub-{index:04d}", f"works_{index:04d}", ev1.id),
+        )
+    db.commit()
+
+    rows = _tier1_edge_rows(db, ["Alpha"])
+
+    assert len(rows) == MAX_TIER1_EDGE_SCAN_PER_ENTITY
+    assert [row["eid"] for row in rows[:3]] == ["hub-0000", "hub-0001", "hub-0002"]
+    assert rows[-1]["eid"] == f"hub-{MAX_TIER1_EDGE_SCAN_PER_ENTITY - 1:04d}"
 
 
 def test_abstention_guard_unrelated_pair(vault) -> None:

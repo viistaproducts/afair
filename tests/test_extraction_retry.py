@@ -22,6 +22,8 @@ from afair.agents.extraction_retry import (
     select_retry_candidates,
 )
 from afair.agents.interpretation import (
+    PROVIDER_DEFERRED_ERROR_TYPE,
+    _count_failed_extractor_attempts,
     read_latest_interpretation,
     write_failed_interpretation,
 )
@@ -161,6 +163,33 @@ def test_transient_failure_is_retried(
     rows = _extractor_rows(ctx, event.content_hash)
     assert [r["status"] for r in rows] == ["failed", "success"]
     # Once succeeded, the event is no longer a retry candidate.
+    assert select_retry_candidates(ctx.db) == []
+
+
+def test_arbitrary_provider_deferrals_do_not_spend_budget_and_recover(
+    ctx: ServerContext, settings_local: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event = _write_text_event(ctx, "deferred until provider admission recovers")
+    for _ in range(MAX_EXTRACTION_RETRIES + 4):
+        _seed_failure(ctx, event, PROVIDER_DEFERRED_ERROR_TYPE)
+
+    rows = _extractor_rows(ctx, event.content_hash)
+    assert len(rows) == MAX_EXTRACTION_RETRIES + 4
+    assert {row["retries"] for row in rows} == {0}
+    assert _count_failed_extractor_attempts(ctx.db, event.content_hash) == 0
+    assert select_retry_candidates(ctx.db) == [(event.id, event.content_hash)]
+
+    monkeypatch.setattr(
+        "afair.agents.extraction_retry.provider_in_cooldown", lambda: False
+    )
+    _patch_llm(monkeypatch, GOOD_EXTRACTION)
+    stats = ExtractionRetryWorker().run(ctx.db, settings_local)
+
+    assert stats["candidates"] == 1
+    assert stats["succeeded"] == 1
+    latest = read_latest_interpretation(ctx.db, event.content_hash)
+    assert latest is not None
+    assert latest.extraction["status"] == "success"
     assert select_retry_candidates(ctx.db) == []
 
 
@@ -359,6 +388,69 @@ def test_cooldown_guard_fail_open_on_unreachable(monkeypatch: pytest.MonkeyPatch
     from afair.agents.extraction_retry import PROVIDER_HEALTH_ENV, provider_in_cooldown
 
     monkeypatch.setenv(PROVIDER_HEALTH_ENV, "http://127.0.0.1:1/health")
+    assert provider_in_cooldown() is False
+
+
+class _ProviderHealthResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+
+    def __enter__(self) -> _ProviderHealthResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return json.dumps(self.payload).encode("utf-8")
+
+
+def _patch_provider_health(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
+) -> None:
+    from afair.agents.extraction_retry import PROVIDER_HEALTH_ENV
+
+    monkeypatch.setenv(PROVIDER_HEALTH_ENV, "http://provider.test/health")
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_args, **_kwargs: _ProviderHealthResponse(payload),
+    )
+
+
+def test_resource_admission_denial_parks_retry_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host resource pressure is provider unavailability, not event failure."""
+    from afair.agents.extraction_retry import provider_in_cooldown
+
+    _patch_provider_health(
+        monkeypatch,
+        {"cooldown_bis": None, "resource_admission": {"allowed": False}},
+    )
+    assert provider_in_cooldown() is True
+
+
+def test_resource_admission_success_does_not_park_retry_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from afair.agents.extraction_retry import provider_in_cooldown
+
+    _patch_provider_health(
+        monkeypatch,
+        {"cooldown_bis": None, "resource_admission": {"allowed": True}},
+    )
+    assert provider_in_cooldown() is False
+
+
+def test_malformed_resource_admission_remains_fail_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from afair.agents.extraction_retry import provider_in_cooldown
+
+    _patch_provider_health(
+        monkeypatch,
+        {"cooldown_bis": None, "resource_admission": {"allowed": "false"}},
+    )
     assert provider_in_cooldown() is False
 
 

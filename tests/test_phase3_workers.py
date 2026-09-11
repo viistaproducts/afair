@@ -19,7 +19,7 @@ from afair.agents.consolidator import (
 )
 from afair.agents.interpretation import write_interpretation
 from afair.agents.invalidation import write_invalidation
-from afair.agents.llm import LLMResult
+from afair.agents.llm import LLMRateLimit, LLMResult
 from afair.agents.pruner import Pruner
 from afair.settings import Settings
 from afair.substrate import open_db, write_event
@@ -515,6 +515,128 @@ def test_consolidator_writes_consolidation_event_for_full_day(
     assert "four small notes" in payload["text"]
     assert payload["themes"] == ["Notes", "Experimentation"]
     assert payload["event_count"] == 4
+
+
+def test_consolidator_provider_preflight_defers_without_llm_or_error_budget(
+    db, settings_local: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(3):
+        write_event(
+            db,
+            origin="u",
+            kind="remember",
+            payload={"content_type": "text", "text": f"deferred event {i}"},
+        )
+
+    gate_calls = 0
+
+    def closed_gate() -> bool:
+        nonlocal gate_calls
+        gate_calls += 1
+        return True
+
+    def forbidden_llm(**_: Any) -> LLMResult:
+        raise AssertionError("closed provider gate must prevent the LLM call")
+
+    monkeypatch.setattr("afair.agents.consolidator.provider_in_cooldown", closed_gate)
+    monkeypatch.setattr("afair.agents.consolidator.call_tool", forbidden_llm)
+
+    stats = Consolidator().run(db, settings_local)
+
+    assert gate_calls == 1
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
+    assert stats["days_consolidated"] == 0
+
+
+def test_consolidator_mid_cycle_denial_stops_remaining_days(
+    db, settings_local: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    today = datetime.now(UTC).date()
+    for offset in range(2):
+        created_at = datetime.combine(today - timedelta(days=offset), datetime.min.time(), UTC)
+        for i in range(3):
+            write_event(
+                db,
+                origin="u",
+                kind="remember",
+                payload={"content_type": "text", "text": f"day {offset} event {i}"},
+                created_at=created_at.replace(hour=i).isoformat(),
+            )
+
+    gate_results = iter((False, True))
+    gate_calls = 0
+    llm_calls = 0
+
+    def changing_gate() -> bool:
+        nonlocal gate_calls
+        gate_calls += 1
+        return next(gate_results)
+
+    def fake_call(**_: Any) -> LLMResult:
+        nonlocal llm_calls
+        llm_calls += 1
+        return LLMResult(
+            data={"narrative": "one day", "themes": ["test"], "open_threads": []},
+            model="m",
+            raw="",
+        )
+
+    monkeypatch.setattr("afair.agents.consolidator.provider_in_cooldown", changing_gate)
+    monkeypatch.setattr("afair.agents.consolidator.call_tool", fake_call)
+
+    stats = Consolidator().run(db, settings_local)
+
+    assert gate_calls == 2
+    assert llm_calls == 1
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
+    assert stats["days_consolidated"] == 1
+
+
+def test_consolidator_rate_limit_race_defers_without_fanning_out(
+    db, settings_local: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    today = datetime.now(UTC).date()
+    for offset in range(3):
+        created_at = datetime.combine(today - timedelta(days=offset), datetime.min.time(), UTC)
+        for i in range(3):
+            write_event(
+                db,
+                origin="u",
+                kind="remember",
+                payload={"content_type": "text", "text": f"race day {offset} event {i}"},
+                created_at=created_at.replace(hour=i).isoformat(),
+            )
+
+    llm_attempts = 0
+
+    def racing_call(**_: Any) -> LLMResult:
+        nonlocal llm_attempts
+        llm_attempts += 1
+        if llm_attempts == 2:
+            raise LLMRateLimit("resource-pressure: host gate turned red")
+        return LLMResult(
+            data={"narrative": "one day", "themes": ["test"], "open_threads": []},
+            model="m",
+            raw="",
+        )
+
+    monkeypatch.setattr("afair.agents.consolidator.LOOKBACK_DAYS", 3)
+    monkeypatch.setattr("afair.agents.consolidator.provider_in_cooldown", lambda: False)
+    monkeypatch.setattr("afair.agents.consolidator.call_tool", racing_call)
+
+    stats = Consolidator().run(db, settings_local)
+
+    assert llm_attempts == 2
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
+    assert stats["days_consolidated"] == 1
+    assert stats["days_checked"] == 2
 
 
 def test_consolidator_idempotent_skips_already_consolidated_days(

@@ -14,6 +14,10 @@ import pytest
 from pydantic import SecretStr
 
 from afair.agents import extractor, interpretation
+from afair.agents.interpretation import (
+    PROVIDER_DEFERRED_ERROR_TYPE,
+    _count_failed_extractor_attempts,
+)
 from afair.agents.llm import LLMRateLimit, LLMResponseError, LLMResult, LLMTimeout
 from afair.mcp import handlers
 from afair.mcp.context import ServerContext, clear_context, set_context
@@ -91,6 +95,14 @@ def ctx(tmp_path: Path) -> Iterator[ServerContext]:
     finally:
         db.close()
         clear_context()
+
+
+@pytest.fixture(autouse=True)
+def _provider_gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests never consult a live provider-health endpoint."""
+    monkeypatch.setattr(
+        "afair.agents.extraction_retry.provider_in_cooldown", lambda: False
+    )
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -198,6 +210,69 @@ def test_extract_rate_limit_writes_failed_interpretation(
     extraction = _load_only_interpretation(ctx)
     assert extraction["status"] == "failed"
     assert extraction["error_type"] == "llm_rate_limit"
+
+
+def test_extract_provider_preflight_defers_without_llm_or_retry_budget(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def unexpected_call(**_: object) -> LLMResult:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("LLM must not run while provider admission is closed")
+
+    monkeypatch.setattr(
+        "afair.agents.extraction_retry.provider_in_cooldown", lambda: True
+    )
+    monkeypatch.setattr("afair.agents.extractor.call_tool", unexpected_call)
+    from afair.substrate import write_event
+
+    event = write_event(
+        ctx.db,
+        origin="user",
+        kind="remember",
+        payload={"content_type": "text", "text": "x", "context": None, "type_hint": None},
+    )
+    extractor.extract_sync(event.id)
+
+    extraction = _load_only_interpretation(ctx)
+    assert calls == 0
+    assert extraction["status"] == "failed"
+    assert extraction["error_type"] == PROVIDER_DEFERRED_ERROR_TYPE
+    assert extraction["retries"] == 0
+    assert _count_failed_extractor_attempts(ctx.db, event.content_hash) == 0
+    terminal = ctx.db.execute(
+        """SELECT COUNT(*) AS n FROM pipeline_events
+           WHERE event_id = ? AND stage = 'extraction.failed'""",
+        (event.id,),
+    ).fetchone()
+    assert terminal["n"] == 1
+
+
+def test_extract_resource_pressure_race_is_non_budget_deferral(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_llm_raises(
+        monkeypatch,
+        LLMRateLimit(
+            "alle Provider limitiert: resource-pressure: verfuegbarer RAM 3.3 GB"
+        ),
+    )
+    from afair.substrate import write_event
+
+    event = write_event(
+        ctx.db,
+        origin="user",
+        kind="remember",
+        payload={"content_type": "text", "text": "x", "context": None, "type_hint": None},
+    )
+    extractor.extract_sync(event.id)
+
+    extraction = _load_only_interpretation(ctx)
+    assert extraction["error_type"] == PROVIDER_DEFERRED_ERROR_TYPE
+    assert extraction["retries"] == 0
+    assert _count_failed_extractor_attempts(ctx.db, event.content_hash) == 0
 
 
 def test_extract_malformed_response_writes_failed_interpretation(

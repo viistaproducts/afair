@@ -209,6 +209,10 @@ async def test_recall_serialization_is_null_free_with_output_schema(tmp_path: Pa
     assert set(recall_tool.output_schema["properties"]) == set(schema["properties"])
     assert "next_cursor" in recall_tool.output_schema["properties"]
     assert "decisions" in recall_tool.output_schema["properties"]
+    coverage_properties = schema["$defs"]["RecallCoverage"]["properties"]
+    assert coverage_properties["historical_fulfilled_hits"]["default"] == 0
+    assert coverage_properties["historical_fulfilled_hits"]["type"] == "integer"
+    assert "never open work" in coverage_properties["historical_fulfilled_hits"]["description"]
 
 
 @pytest.mark.asyncio

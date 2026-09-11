@@ -49,6 +49,20 @@ coverage.xml
 .env
 .env.local
 .env.*.local
+# Sicherungskopien der Umgebungsdatei enthalten echte Schluessel —
+# muessen VOR jedem Push ausgeschlossen sein (Rat 11.09.2026).
+.env.bak*
+# Generierte Graph-Ausgabe, kein Quellcode.
+graphify-out/
+# Betriebskonfiguration des Betreibers — absichtlich NICHT veroeffentlicht.
+# Die AGPL-3.0 verlangt den Quellcode, nicht die Einsatzumgebung. Ausserdem
+# verweist docker-compose.override.yml auf einen Pfad ausserhalb des Repos
+# (../afair-data/afair.public.env); compose laedt die Datei automatisch, womit
+# `docker compose up` bei jedem Klonenden abbrechen wuerde.
+# Vorlage fuer eigene Installationen: docs/self-hosting.md und das Dockerfile.
+docker-compose.yml
+docker-compose.override.yml
+docker-compose.public.yml
 *.backup
 *.pem
 *.key

@@ -356,6 +356,12 @@
                     "title": "Caveats",
                     "type": "array"
                   },
+                  "historical_fulfilled_hits": {
+                    "default": 0,
+                    "description": "Returned chain-evidence commitments already marked fulfilled; historical evidence, never open work or live priority.",
+                    "title": "Historical Fulfilled Hits",
+                    "type": "integer"
+                  },
                   "invalidated_hits": {
                     "default": 0,
                     "title": "Invalidated Hits",

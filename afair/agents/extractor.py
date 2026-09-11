@@ -33,10 +33,11 @@ from .binary_extractors import (
 from .binder import find_and_record_links
 from .embedding import EmbeddingError, embed_text, serialize_vector
 from .interpretation import (
+    PROVIDER_DEFERRED_ERROR_TYPE,
     write_failed_interpretation,
     write_interpretation,
 )
-from .llm import LLMError, LLMResponseError, call_tool
+from .llm import LLMError, LLMRateLimit, LLMResponseError, call_tool
 from .prompts import (
     EXTRACTOR_SCHEMA_VERSION,
     EXTRACTOR_SYSTEM_PROMPT,
@@ -281,6 +282,25 @@ def _run_extraction(
         producer=f"extractor:{model}",
     )
 
+    # Use the same fail-closed provider/resource admission signal as the
+    # extraction-retry worker before any LLM-capable modality starts. A red
+    # gate is operational backpressure, not evidence against this event, so
+    # append a typed non-budget marker instead of consuming a finite retry.
+    # The retry worker selects this marker after the gate turns green.
+    from .extraction_retry import provider_in_cooldown
+
+    if provider_in_cooldown():
+        log.info("extractor.provider_deferred", event_id=event_id, model=model)
+        write_failed_interpretation(
+            db,
+            event=event,
+            version=EXTRACTOR_SCHEMA_VERSION,
+            produced_by=f"extractor:{model}",
+            error_type=PROVIDER_DEFERRED_ERROR_TYPE,
+            error_message="provider or host resource admission gate unavailable",
+        )
+        return
+
     payload = event.payload or {}
     content_type = payload.get("content_type")
     mime = payload.get("mime") if isinstance(payload, dict) else None
@@ -459,10 +479,16 @@ def _run_extraction(
                 timeout=EXTRACTION_LLM_TIMEOUT_SECONDS,
             )
         except LLMError as e:
+            # Admission can turn red after the preflight but before provider
+            # execution. Preserve that narrow race as the same non-budget
+            # deferral rather than a genuine rate-limit attempt.
+            error_type = e.error_type
+            if isinstance(e, LLMRateLimit) and "resource-pressure:" in str(e).lower():
+                error_type = PROVIDER_DEFERRED_ERROR_TYPE
             log.warning(
                 "extractor.llm_error",
                 event_id=event_id,
-                error_type=e.error_type,
+                error_type=error_type,
                 error=str(e),
                 model=model,
             )
@@ -471,7 +497,7 @@ def _run_extraction(
                 event=event,
                 version=EXTRACTOR_SCHEMA_VERSION,
                 produced_by=produced_by,
-                error_type=e.error_type,
+                error_type=error_type,
                 error_message=str(e),
             )
             return

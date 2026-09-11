@@ -106,7 +106,12 @@ from ..substrate.graph_walk import DEFAULT_LIMITS as GRAPH_WALK_LIMITS
 from ..substrate.graph_walk import effective_validity_batch, walk_from_events
 from ..substrate.kinds import ONTOLOGY_PROPOSAL_ID_PREFIX
 from ..substrate.search import FTS5_SPECIALS_RE, MMR_DEFAULT_LAMBDA, mmr_rerank
-from ..substrate.temporal import read_event_temporal_batch, temporal_relevance
+from ..substrate.temporal import (
+    TEMPORAL_CLASSES,
+    next_occurrence,
+    read_event_temporal_batch,
+    temporal_relevance,
+)
 from . import schemas
 from .assoc_expand import events_via_chain
 from .auth import current_client
@@ -457,8 +462,9 @@ def _shape_interpretation(
       entities are present (redundant) and minus null edge validity bounds.
     - ``compact``: the AI-useful minimum — best_guess_kind + capped summary,
       canonical entities trimmed to ``{id, canonical_name, kind}`` (≤N), edges
-      trimmed (≤N, null validity dropped), surprise_score, temporal_class. All
-      other extractor/overlay fields are dropped (re-fetchable via full/by_id).
+      trimmed (≤N, null validity dropped), surprise_score, temporal_class, and
+      closure_state. All other extractor/overlay fields are dropped
+      (re-fetchable via full/by_id).
     """
     if verbosity != "compact":
         base = _interpretation_summary(extraction) if extraction is not None else None
@@ -522,6 +528,8 @@ def _shape_interpretation(
             interp["surprise_score"] = overlay["surprise_score"]
         if "temporal_class" in overlay:
             interp["temporal_class"] = overlay["temporal_class"]
+        if "closure_state" in overlay:
+            interp["closure_state"] = overlay["closure_state"]
     return interp or None
 
 
@@ -1577,9 +1585,11 @@ def _diversify(events: list[Event], *, limit: int) -> list[Event]:
 def _build_temporal_overlay(
     events: list[Event], db: sqlite3.Connection
 ) -> dict[str, dict[str, Any]]:
-    """Per-hit temporal annotation (class + current relevance) for the
-    interpretation dict, so the AI can SEE why a memory ranked where it did.
-    Merged into the entity overlay; absent for hits with no temporal record."""
+    """Per-hit temporal class, relevance, and explicit closure annotation.
+
+    Merged into the interpretation overlay so every verbosity can distinguish
+    fulfilled history from open work. Absent for hits with no temporal row.
+    """
     if not events:
         return {}
     temporal_map = read_event_temporal_batch(db, [e.content_hash for e in events])
@@ -1595,6 +1605,8 @@ def _build_temporal_overlay(
             "temporal_class": record.temporal_class,
             "temporal_relevance": round(temporal_relevance(record, now), 3),
         }
+        if record.closure_state is not None:
+            overlay[e.content_hash]["closure_state"] = record.closure_state
     return overlay
 
 
@@ -1633,6 +1645,7 @@ def _compute_coverage(
     invalidations: dict[str, Any],
     conflicts: dict[str, list[dict[str, Any]]],
     overlay: dict[str, dict[str, Any]] | None = None,
+    historical_evidence_hashes: set[str] | None = None,
 ) -> RecallCoverage:
     """The honesty layer — what the vault does NOT confidently tell you.
 
@@ -1703,6 +1716,18 @@ def _compute_coverage(
             f"{invalidated} returned record(s) were later superseded; check the invalidation note."
         )
 
+    completed_historical = sum(
+        1
+        for event in events
+        if event.content_hash in (historical_evidence_hashes or set())
+        and (overlay or {}).get(event.content_hash, {}).get("closure_state") == "fulfilled"
+    )
+    if completed_historical:
+        caveats.append(
+            f"{completed_historical} returned historical commitment record(s) are fulfilled; "
+            "use them as completed evidence, not as open work."
+        )
+
     # Low-confidence relations (ADR-0004): served, unreviewed edges below the
     # caveat threshold are surfaced WITH a caveat (recall honesty), not hidden —
     # and they feed the correction-on-recall loop.
@@ -1720,19 +1745,33 @@ def _compute_coverage(
         invalidated_hits=invalidated,
         thin_evidence=thin,
         low_confidence_edges=low_conf_edges,
+        historical_fulfilled_hits=completed_historical,
     )
 
 
-def _article_first_order(events: list[Event], invalidated: set[str] | None = None) -> list[Event]:
-    """Put living syntheses, then legacy entity articles, before raw hits.
+SYNTHESIS_HOIST_LIMIT = 4
+CHAIN_EVIDENCE_HOIST_LIMIT = 4
+HISTORICAL_CHAIN_EVIDENCE_LIMIT = 2
+
+
+def _article_first_order(
+    events: list[Event],
+    invalidated: set[str] | None = None,
+    *,
+    active_chain_hits: list[Event] | None = None,
+    historical_chain_hits: list[Event] | None = None,
+) -> list[Event]:
+    """Order synthesis, active evidence, completed history, then raw hits.
 
     A synthesis only appears when it matched the query. It is denser than
     the raw events behind it, so recall presents it first while preserving
     the underlying ranking inside each partition. The automatic living
     synthesis takes precedence over the older per-entity article format.
 
-    Superseded synthesis events are dropped entirely. Their raw source
-    events remain available and retain the usual invalidation annotation.
+    Superseded synthesis events are dropped entirely. Their raw source events
+    remain available and retain the usual invalidation annotation. Chain roles
+    are optional so browse mode and legacy callers keep their old behavior.
+    Only candidates already present may move; duplicates collapse by event ID.
     """
     invalidated = invalidated or set()
     synthesis_kinds = {LIVING_SYNTHESIS_KIND, ENTITY_ARTICLE_KIND}
@@ -1746,10 +1785,169 @@ def _article_first_order(events: list[Event], invalidated: set[str] | None = Non
         for event in events
         if event.kind == ENTITY_ARTICLE_KIND and event.content_hash not in invalidated
     ]
-    rest = [event for event in events if event.kind not in synthesis_kinds]
-    if living or legacy:
-        return living + legacy + rest
-    return rest if any(event.kind in synthesis_kinds for event in events) else events
+    if not living and not legacy and not active_chain_hits and not historical_chain_hits:
+        rest = [event for event in events if event.kind not in synthesis_kinds]
+        return rest if any(event.kind in synthesis_kinds for event in events) else events
+
+    by_id = {event.id: event for event in events}
+    ordered: list[Event] = []
+    seen: set[str] = set()
+
+    def append_group(group: list[Event], budget: int | None = None) -> None:
+        added = 0
+        for hit in group:
+            event = by_id.get(hit.id)
+            if event is None or event.id in seen:
+                continue
+            ordered.append(event)
+            seen.add(event.id)
+            added += 1
+            if budget is not None and added >= budget:
+                break
+
+    append_group(living + legacy, SYNTHESIS_HOIST_LIMIT)
+    append_group(active_chain_hits or [], CHAIN_EVIDENCE_HOIST_LIMIT)
+    append_group(historical_chain_hits or [], HISTORICAL_CHAIN_EVIDENCE_LIMIT)
+    valid_article_ids = {event.id for event in living + legacy}
+    for event in events:
+        if event.id in seen:
+            continue
+        if event.kind in synthesis_kinds and event.id not in valid_article_ids:
+            continue
+        ordered.append(event)
+        seen.add(event.id)
+    return ordered
+
+
+def _reserve_chain_candidates(
+    events: list[Event], chain_hits: list[Event], *, limit: int
+) -> list[Event]:
+    """Append the chain arm's head without evicting fused candidates.
+
+    RRF may otherwise evict chain rank four before the later evidence hoist
+    gets a chance to order it. Add at most the same four-event evidence budget
+    before temporal scoring, but never replace a direct candidate: doing so
+    would make cursor pages skip live results when stale chain hits later sink.
+    The work set remains bounded to ``limit + 4``.
+    """
+    if not chain_hits or limit <= 0:
+        return events[: max(limit, 0)]
+    kept = list(events[:limit])
+    seen = {event.id for event in kept}
+    added = 0
+    for event in chain_hits:
+        if event.id not in seen:
+            kept.append(event)
+            seen.add(event.id)
+            added += 1
+            if added >= CHAIN_EVIDENCE_HOIST_LIMIT:
+                break
+    return kept
+
+
+def _reserve_historical_chain_candidates(
+    events: list[Event], chain_hits: list[Event], *, limit: int
+) -> list[Event]:
+    """Reserve at most two fulfilled commitments without replacing active hits."""
+    if not chain_hits or limit <= 0:
+        return events
+    kept = list(events)
+    seen = {event.id for event in kept}
+    added = 0
+    for event in chain_hits:
+        if event.id not in seen:
+            kept.append(event)
+            seen.add(event.id)
+            added += 1
+            if added >= HISTORICAL_CHAIN_EVIDENCE_LIMIT:
+                break
+    return kept
+
+
+def _chain_evidence_first(events: list[Event], chain_hits: list[Event]) -> list[Event]:
+    """Hoist up to four retained chain hits in the chain arm's own order.
+
+    Only events already present in the bounded candidate pool may move.
+    The caller filters authoritative/clock-expired source events and runs
+    temporal relevance before this helper. Remaining candidates keep their
+    order and duplicate IDs collapse deterministically.
+    """
+    if not chain_hits:
+        return events
+    by_id = {event.id: event for event in events}
+    ordered: list[Event] = []
+    seen: set[str] = set()
+    for hit in chain_hits:
+        event = by_id.get(hit.id)
+        if event is not None and event.id not in seen:
+            ordered.append(event)
+            seen.add(event.id)
+            if len(ordered) >= CHAIN_EVIDENCE_HOIST_LIMIT:
+                break
+    for event in events:
+        if event.id not in seen:
+            ordered.append(event)
+            seen.add(event.id)
+    return ordered
+
+
+def _promotable_chain_hits(
+    chain_hits: list[Event], db: sqlite3.Connection, *, now: datetime | None = None
+) -> list[Event]:
+    """Return evidence that may safely receive reservation/hoist priority.
+
+    Decayed evidence remains retrievable through the direct search arms (and
+    through the explicit deep/history lens), but the live chain-expansion arm
+    must not inject or boost it. Otherwise it can overlap cursor pages and
+    permanently displace live direct results.
+    """
+    active, _historical = _partition_chain_evidence(chain_hits, db, now=now)
+    return active
+
+
+def _partition_chain_evidence(
+    chain_hits: list[Event], db: sqlite3.Connection, *, now: datetime | None = None
+) -> tuple[list[Event], list[Event]]:
+    """Split chain evidence into live priority and fulfilled history roles.
+
+    Authoritatively invalidated events are removed by the caller before this
+    temporal classification. Superseded or malformed temporal rows fail
+    closed. Fulfilled commitments remain evidence, but never live priority.
+    """
+    if not chain_hits:
+        return [], []
+    temporal = read_event_temporal_batch(db, [event.content_hash for event in chain_hits])
+    moment = now or datetime.now(UTC)
+    active: list[Event] = []
+    historical: list[Event] = []
+    allowed_closure_states = {None, "open", "fulfilled", "superseded"}
+    for event in chain_hits:
+        record = temporal.get(event.content_hash)
+        if record is None:
+            active.append(event)
+            continue
+        if (
+            record.temporal_class not in TEMPORAL_CLASSES
+            or record.closure_state not in allowed_closure_states
+            or record.temporal_class == "superseded"
+            or record.closure_state == "superseded"
+        ):
+            continue
+        if record.closure_state == "fulfilled":
+            if record.temporal_class == "commitment":
+                historical.append(event)
+            continue
+        try:
+            clock_decays = record.temporal_class == "one_off" or (
+                record.temporal_class == "periodic"
+                and next_occurrence(record, moment) is None
+            )
+            if clock_decays and temporal_relevance(record, moment) < 1.0:
+                continue
+        except (OverflowError, TypeError, ValueError):
+            continue
+        active.append(event)
+    return active, historical
 
 
 def recall(
@@ -1950,6 +2148,8 @@ def recall(
         invalidations = _attach_invalidations([target], db)
         conflicts = _attach_conflicts([target], db)
         overlay = _build_entity_overlay([target], db)
+        for chash, temporal_fields in _build_temporal_overlay([target], db).items():
+            overlay.setdefault(chash, {}).update(temporal_fields)
         interp_map = read_latest_interpretations_batch(db, [target.content_hash])
         linked_map = get_linked_event_ids_batch(db, [target.content_hash])
         # Provenance (ADR-0006): by_id/by_content_hash always serve the full
@@ -1990,11 +2190,14 @@ def recall(
     # ── Search / browse mode ───────────────────────────────────────────────
     events: list[Event]
     depth_used: Depth = depth
+    active_chain_hits: list[Event] = []
+    historical_chain_hits: list[Event] = []
 
     # Overfetch by (offset + page + 1): the +1 makes has_more exact, the offset
     # covers the skipped prefix. Bounded so a huge cursor can't fan out the
-    # underlying scans. Everything below fetches fetch_n, then we slice the
-    # requested window after all reordering.
+    # underlying scans. Retrieval arms may add a bounded allowance for known
+    # fulfilled chain IDs, filter those IDs, and trim back to fetch_n; this
+    # prevents historical overlap from consuming live backend slots.
     fetch_n = min(offset + eff_limit + 1, MAX_RECALL_OFFSET + MAX_RECALL_LIMIT + 1)
 
     if query is None or not query.strip():
@@ -2013,8 +2216,6 @@ def recall(
         # surface form, pull those events as a third ranking signal.
         # Returns [] when nothing matches — pure no-op for non-entity
         # queries.
-        entity_hits = _events_via_entity_match(db, query, limit=fetch_n)
-
         # P1b chain arm — multi-entity queries ("S O") whose evidence spans
         # events that each mention only PART of the query. Expands the
         # query's entities one hop (hard edges + soft-association sidecar)
@@ -2022,10 +2223,48 @@ def recall(
         # single-concept and prose queries; fails soft; kill switch
         # AFAIR_CHAIN_RECALL=0. Gate that motivated it: multihop both@8
         # 5% baseline — query-term expansion alone reached only 10%.
-        chain_hits = events_via_chain(db, ctx.vault_dir, query)
+        chain_hits = events_via_chain(
+            db, ctx.vault_dir, query, as_of=normalized_as_of
+        )
+        # No query may reserve or hoist evidence whose source event the
+        # operator has superseded. ``as_of`` is only a world-time lens;
+        # knowledge-time invalidations remain authoritative in every view.
+        if chain_hits:
+            chain_invalidations = _attach_invalidations(chain_hits, db)
+            chain_hits = [
+                event for event in chain_hits
+                if event.content_hash not in chain_invalidations
+            ]
+        # Evidence and priority are separate roles. Live evidence may receive
+        # the established four-slot reservation/hoist. Fulfilled commitments
+        # remain historical evidence with a two-slot budget and an explicit
+        # closure overlay; superseded/expired/malformed evidence gets no chain
+        # ranking influence at any depth (deep can still find it directly).
+        active_chain_hits, all_historical_chain_hits = _partition_chain_evidence(
+            chain_hits, db
+        )
+        all_historical_ids = {event.id for event in all_historical_chain_hits}
+        historical_chain_hits = all_historical_chain_hits[:HISTORICAL_CHAIN_EVIDENCE_LIMIT]
+        active_ids = {event.id for event in active_chain_hits}
+        arm_fetch_cap = MAX_RECALL_OFFSET + MAX_RECALL_LIMIT + 1
+        arm_fetch_n = min(fetch_n + len(all_historical_ids), arm_fetch_cap)
+        entity_hits = [
+            event
+            for event in _events_via_entity_match(db, query, limit=arm_fetch_n)
+            if event.id not in all_historical_ids
+        ][:fetch_n]
+        rrf_chain_hits = [
+            event
+            for event in chain_hits
+            if event.id in active_ids
+        ]
 
         if depth == "shallow" or not ctx.semantic_recall_enabled:
-            fts_hits = search_fts(db, query, limit=fetch_n)
+            fts_hits = [
+                event
+                for event in search_fts(db, query, limit=arm_fetch_n)
+                if event.id not in all_historical_ids
+            ][:fetch_n]
             events = rrf_merge(fts_hits, entity_hits, limit=fetch_n) if entity_hits else fts_hits
             depth_used = "shallow"
         else:
@@ -2033,7 +2272,11 @@ def recall(
             emb_future = _RECALL_POOL.submit(
                 embed_query, model=ctx.embedding_model, text=query, api_key=api_key
             )
-            fts_hits = search_fts(db, query, limit=fetch_n)
+            fts_hits = [
+                event
+                for event in search_fts(db, query, limit=arm_fetch_n)
+                if event.id not in all_historical_ids
+            ][:fetch_n]
             try:
                 embedding = emb_future.result()
             except EmbeddingError:
@@ -2045,7 +2288,11 @@ def recall(
                     note, "semantic recall unavailable; returned FTS-only results"
                 )
             else:
-                vec_hits = search_vec(db, embedding, limit=fetch_n)
+                vec_hits = [
+                    event
+                    for event in search_vec(db, embedding, limit=arm_fetch_n)
+                    if event.id not in all_historical_ids
+                ][:fetch_n]
                 # Fuse FTS+vec first (hybrid baseline), then layer in the
                 # entity-match boost. Double-counted appearances naturally
                 # rank higher — events that BOTH match by name AND match
@@ -2054,19 +2301,29 @@ def recall(
                 events = rrf_merge(hybrid, entity_hits, limit=fetch_n) if entity_hits else hybrid
                 depth_used = "normal"
 
-        # Chain-arm merge (P1b) — one line after both branches so shallow,
-        # degraded-embedding and normal all get it. RRF keeps direct text
-        # matches competitive; chain evidence (>=2 expanded entities) enters
-        # ranked by chain strength.
-        if chain_hits:
-            events = rrf_merge(events, chain_hits, limit=fetch_n)
+        # Active chain merge — shallow, degraded-embedding and normal all get
+        # it. Fulfilled history intentionally does not enter RRF or graph
+        # expansion; it is inserted only in the final historical role below.
+        if rrf_chain_hits:
+            events = rrf_merge(events, rrf_chain_hits, limit=fetch_n)
+        if active_chain_hits:
+            events = _reserve_chain_candidates(
+                events, active_chain_hits, limit=fetch_n
+            )
 
         # depth="deep" — follow the entity graph out from what the direct arms
         # found. Placed after BOTH branches so a deep recall still expands when
         # semantic recall is off or the embedding call failed: the walk reads
         # the graph, it never needs a vector.
         if depth == "deep":
+            # A fulfilled commitment may also have matched FTS directly. Its
+            # chain role is still historical, so do not let that accidental
+            # direct overlap turn it into a graph seed before final insertion.
+            if all_historical_ids:
+                events = [event for event in events if event.id not in all_historical_ids]
             events, walk_note = _expand_via_graph(events, db, limit=fetch_n, as_of=normalized_as_of)
+            if all_historical_ids:
+                events = [event for event in events if event.id not in all_historical_ids]
             note = _combine_notes(note, walk_note)
             if normalized_as_of:
                 note = _combine_notes(note, f"world-time lens: {normalized_as_of}")
@@ -2099,29 +2356,23 @@ def recall(
         if depth != "deep":
             events = _temporal_rerank(events, db, invalidated=set(invalidations))
 
-        # Article-first: when an entity article matched, surface the dense
-        # synthesis before the raw events it summarizes (query path only —
-        # browse mode stays chronological).
-        events = _article_first_order(events, invalidated=set(invalidations))
-
-        # Chain-evidence hoist (P1b): when the query named two connectable
-        # entities, the events EVIDENCING that connection belong on page 1 —
-        # RRF alone lets three text arms push them under the fold (measured:
-        # multihop legs missing from top-8 despite being in the chain arm).
-        # Same pattern as the article hoist above; capped at 3 so text
-        # relevance keeps the rest of the page.
-        if chain_hits:
-            chain_ids = {e.id for e in chain_hits[:3]}
-            hoisted = [e for e in events if e.id in chain_ids]
-            if hoisted:
-                rest = [e for e in events if e.id not in chain_ids]
-                events = hoisted + rest
-
-        # Diversity last, so it reorders the FINAL ranking rather than one that
-        # a later pass would have rearranged anyway. deep-only, and the pass is
-        # rank-preserving for a list that holds no near-duplicates.
+        # Deep diversity runs before the evidence/article role order. Re-add
+        # any evidence it truncated from the bounded MMR head, then apply the
+        # one final deterministic order shared by every depth.
         if depth == "deep":
             events = _diversify(events, limit=fetch_n)
+        if active_chain_hits:
+            events = _reserve_chain_candidates(events, active_chain_hits, limit=fetch_n)
+        if historical_chain_hits:
+            events = _reserve_historical_chain_candidates(
+                events, historical_chain_hits, limit=fetch_n
+            )
+        events = _article_first_order(
+            events,
+            invalidated=set(invalidations),
+            active_chain_hits=active_chain_hits,
+            historical_chain_hits=historical_chain_hits,
+        )
 
     # Cursor slice (P1-2): the searches overfetched by (offset + page + 1), and
     # invalidations were computed on that fuller list above (a dict superset is
@@ -2188,7 +2439,15 @@ def recall(
         depth_used=depth_used,
         note=_combine_notes(decide_note, note),
         summary=summary,
-        coverage=_compute_coverage(events, invalidations, conflicts, overlay),
+        coverage=_compute_coverage(
+            events,
+            invalidations,
+            conflicts,
+            overlay,
+            historical_evidence_hashes={
+                event.content_hash for event in historical_chain_hits
+            },
+        ),
         pending_corrections=pending,
         pending_corrections_count=pending_count,
         decisions=decisions_out,

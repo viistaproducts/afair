@@ -11,7 +11,7 @@ from afair.agents import living_syntheses as ls
 from afair.agents.binder import BINDER_PRODUCED_BY
 from afair.agents.interpretation import write_interpretation
 from afair.agents.invalidation import INVALIDATE_KIND, write_invalidation
-from afair.agents.llm import LLMResult
+from afair.agents.llm import LLMRateLimit, LLMResult
 from afair.settings import Settings
 from afair.substrate import open_db, write_event
 from afair.substrate.entities import write_entity, write_entity_mention
@@ -123,6 +123,85 @@ def test_discovers_entity_cluster_without_a_user_category(conn, monkeypatch) -> 
     assert payload["citation_coverage"] == 1.0
     assert "category" not in payload
     assert "type" not in payload
+
+
+def test_provider_preflight_defers_living_synthesis_without_llm_error(conn, monkeypatch) -> None:
+    for index in range(3):
+        source = _event(conn, f"Atlas deferred {index}")
+        _mention(conn, source, "Atlas")
+    counter: dict[str, int] = {}
+    _stub_llm(monkeypatch, counter=counter)
+    monkeypatch.setattr(ls, "provider_in_cooldown", lambda: True)
+
+    stats = ls.LivingSynthesisWorker().run(conn, Settings())
+
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
+    assert stats["written"] == 0
+    assert counter.get("calls", 0) == 0
+    assert _syntheses(conn) == []
+
+
+def test_mid_cycle_denial_stops_remaining_living_synthesis_candidates(conn, monkeypatch) -> None:
+    for cluster in ("Atlas", "Borealis", "Cygnus"):
+        for index in range(3):
+            source = _event(conn, f"{cluster} note {index}")
+            _mention(conn, source, cluster)
+    counter: dict[str, int] = {}
+    _stub_llm(monkeypatch, counter=counter)
+    gate_results = iter((False, True))
+    gate_calls = 0
+
+    def changing_gate() -> bool:
+        nonlocal gate_calls
+        gate_calls += 1
+        return next(gate_results)
+
+    monkeypatch.setattr(ls, "provider_in_cooldown", changing_gate)
+
+    stats = ls.LivingSynthesisWorker().run(conn, Settings())
+
+    assert stats["candidates"] >= 3
+    assert gate_calls == 2
+    assert counter["calls"] == 1
+    assert stats["written"] == 1
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
+
+
+def test_rate_limit_race_stops_remaining_living_synthesis_candidates(conn, monkeypatch) -> None:
+    for cluster in ("Atlas", "Borealis", "Cygnus"):
+        for index in range(3):
+            source = _event(conn, f"{cluster} race note {index}")
+            _mention(conn, source, cluster)
+    attempts = 0
+
+    def racing_call(**_: Any) -> LLMResult:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise LLMRateLimit("provider-wide throttle")
+        return LLMResult(
+            data={
+                "title": "First synthesis",
+                "summary": "The first candidate succeeded.",
+                "key_points": [],
+                "open_questions": [],
+                "conflict_notes": [],
+            },
+            model="stub",
+            raw="{}",
+        )
+
+    monkeypatch.setattr(ls, "provider_in_cooldown", lambda: False)
+    monkeypatch.setattr(ls, "call_tool", racing_call)
+
+    stats = ls.LivingSynthesisWorker().run(conn, Settings())
+
+    assert attempts == 2
+    assert stats["written"] == 1
+    assert stats["provider_deferred"] is True
+    assert stats["llm_errors"] == 0
 
 
 def test_unchanged_cluster_is_a_no_op(conn, monkeypatch) -> None:

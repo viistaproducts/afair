@@ -31,7 +31,7 @@ from afair.agents.entity_canonicalizer import (
 )
 from afair.agents.interpretation import write_failed_interpretation, write_interpretation
 from afair.agents.invalidation import write_invalidation
-from afair.agents.llm import LLMError, LLMResult
+from afair.agents.llm import LLMError, LLMRateLimit, LLMResult
 from afair.settings import Settings
 from afair.substrate import (
     iter_edges_for_entity,
@@ -464,6 +464,72 @@ def test_llm_error_falls_back_to_new(
     stats = EntityCanonicalizer().run(db, settings)
     assert stats["llm_errors"] == 1
     assert stats["entities_created"] == 1
+
+
+def test_rate_limit_stops_stage1_homonym_without_creating_fallback(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A global 429 must not turn a same-name ambiguity into a new entity."""
+    _no_sleep(monkeypatch)
+
+    _write_event_with_extraction(
+        db,
+        text="Apple released a product",
+        entities=[{"name": "Apple", "type": "organization"}],
+    )
+    EntityCanonicalizer().run(db, settings)
+
+    blocked_hash = _write_event_with_extraction(
+        db,
+        text="Apple is a fruit",
+        entities=[{"name": "Apple", "type": "concept"}],
+    )
+
+    def _rate_limited(**_: Any) -> LLMResult:
+        raise LLMRateLimit("resource-pressure: host gate red")
+
+    monkeypatch.setattr(ec, "call_tool", _rate_limited)
+
+    with pytest.raises(LLMRateLimit, match="resource-pressure"):
+        EntityCanonicalizer().run(db, settings)
+
+    assert iter_mentions_for_event(db, blocked_hash) == []
+    assert db.execute("SELECT COUNT(*) FROM entities").fetchone()[0] == 1
+
+
+def test_rate_limit_stops_stage2_candidate_without_creating_fallback(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A global 429 must stop after one candidate judgment attempt."""
+    _no_sleep(monkeypatch)
+
+    _write_event_with_extraction(
+        db,
+        text="Sajinth runs Athara",
+        entities=[{"name": "Sajinth", "type": "person"}],
+    )
+    EntityCanonicalizer().run(db, settings)
+
+    blocked_hash = _write_event_with_extraction(
+        db,
+        text="Maya joined Athara",
+        entities=[{"name": "Maya", "type": "person"}],
+    )
+    attempts = 0
+
+    def _rate_limited(**_: Any) -> LLMResult:
+        nonlocal attempts
+        attempts += 1
+        raise LLMRateLimit("resource-pressure: host gate red")
+
+    monkeypatch.setattr(ec, "call_tool", _rate_limited)
+
+    with pytest.raises(LLMRateLimit, match="resource-pressure"):
+        EntityCanonicalizer().run(db, settings)
+
+    assert attempts == 1
+    assert iter_mentions_for_event(db, blocked_hash) == []
+    assert db.execute("SELECT COUNT(*) FROM entities").fetchone()[0] == 1
 
 
 # ── relations → edges ─────────────────────────────────────────────────────

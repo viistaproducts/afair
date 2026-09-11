@@ -49,6 +49,7 @@ import structlog
 from ..substrate import observability, pipeline_events
 from .cold_path import ColdPathWorker
 from .extraction_retry import MAX_EXTRACTION_RETRIES, TRANSIENT_ERROR_TYPES
+from .interpretation import PROVIDER_DEFERRED_ERROR_TYPE
 
 if TYPE_CHECKING:
     import sqlite3
@@ -155,7 +156,9 @@ def _failed_aggregate_sql(transient_placeholders: str) -> str:
                (SELECT COUNT(*) FROM interpretations f
                 WHERE f.event_hash = l.event_hash
                   AND f.produced_by LIKE 'extractor:%'
-                  AND json_extract(f.extraction, '$.status') = 'failed') AS attempts
+                  AND json_extract(f.extraction, '$.status') = 'failed'
+                  AND COALESCE(json_extract(f.extraction, '$.error_type'), '')
+                      != :provider_deferred) AS attempts
         FROM latest l
         WHERE l.rn = 1 AND json_extract(l.extraction, '$.status') = 'failed'
     )
@@ -213,6 +216,7 @@ class ExpectationChecker(ColdPathWorker):
         transient_named = ",".join(f":t{i}" for i in range(len(transient)))
         failed_params: dict[str, Any] = {f"t{i}": v for i, v in enumerate(transient)}
         failed_params["max_retries"] = MAX_EXTRACTION_RETRIES
+        failed_params["provider_deferred"] = PROVIDER_DEFERRED_ERROR_TYPE
         # P2a: bound query 2's window scan to the same LOOKBACK_DAYS as query 1
         # (b68b665 added it only to query 1). Older interpretations are a
         # one-time backfill concern, not live monitoring, and leaving the window

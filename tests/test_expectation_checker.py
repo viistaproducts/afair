@@ -27,7 +27,10 @@ from afair.agents.expectation_checker import (
     LOOKBACK_DAYS,
     ExpectationChecker,
 )
-from afair.agents.interpretation import write_failed_interpretation
+from afair.agents.interpretation import (
+    PROVIDER_DEFERRED_ERROR_TYPE,
+    write_failed_interpretation,
+)
 from afair.agents.prompts import EXTRACTOR_SCHEMA_VERSION
 from afair.settings import Settings
 from afair.substrate import observability, open_db, write_event
@@ -227,6 +230,19 @@ def test_retry_exhausted_counted(db: sqlite3.Connection, settings_local: Setting
     assert stats["retry_exhausted"] == 1
     assert stats["permanent_failures"] == 0
     assert stats["expectation_violations"] == 1
+
+
+def test_provider_deferrals_never_become_retry_exhausted_or_violations(
+    db: sqlite3.Connection, settings_local: Settings
+) -> None:
+    event = _write_event(db, "provider admission remains closed")
+    for _ in range(12):
+        _seed_failure(db, event, PROVIDER_DEFERRED_ERROR_TYPE)
+
+    stats = _run(db, settings_local)
+    assert stats["retry_exhausted"] == 0
+    assert stats["permanent_failures"] == 0
+    assert stats["expectation_violations"] == 0
 
 
 def test_permanent_failure_counted(db: sqlite3.Connection, settings_local: Settings) -> None:

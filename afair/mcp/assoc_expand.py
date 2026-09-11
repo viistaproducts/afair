@@ -37,11 +37,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from ..substrate.edge_validity import normalize_temporal_bound
 from ..substrate.events import Event, row_to_event
+from ..substrate.graph_walk import effective_validity_batch, is_currently_valid
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,6 +71,20 @@ BRIDGE_NEIGHBORS_PER_ENTITY = 25
 chain (Jarvis—Mac Mini—Tailnet) fell out of the top-6 soft neighbors and
 the bridge set degenerated to generic hubs. Widening the CANDIDATE pool
 for the intersection is cheap; the intersection itself stays small."""
+
+MAX_HARD_EDGE_SCAN = 256
+"""Absolute per-entity SQL scan ceiling before the smaller neighbor cap.
+
+Hub entities can have thousands of incident edges.  The query must stay
+bounded even when most candidates later fail their world-time validity.
+"""
+
+MAX_TIER1_EDGE_SCAN_PER_ENTITY = 256
+"""Bound incident source-evidence rows per named query entity.
+
+The query recognizer itself is capped at four entities, so Tier 1 processes
+at most 1024 edge rows before its much smaller event-output limit.
+"""
 
 MAX_CHAIN_EVENTS = 16
 """Arm output cap — the RRF merge downstream only rewards the head anyway."""
@@ -124,28 +141,80 @@ def _query_entity_names(db: sqlite3.Connection, query: str) -> list[str]:
     return found
 
 
+def _lens_moment(as_of: str | None) -> datetime:
+    raw = normalize_temporal_bound(as_of) if as_of is not None else None
+    return datetime.fromisoformat(raw) if raw is not None else datetime.now(UTC)
+
+
+def _visible_edge_ids(
+    db: sqlite3.Connection, rows: list[sqlite3.Row], moment: datetime
+) -> set[str]:
+    """Apply world-time validity while keeping learned invalidations authoritative."""
+    bounds = {row["eid"]: (row["valid_from"], row["valid_to"]) for row in rows}
+    effective = effective_validity_batch(db, bounds)
+    visible: set[str] = set()
+    for row in rows:
+        invalidated_raw = normalize_temporal_bound(row["invalidated_at"])
+        # ``as_of`` is the public world-time lens, not a reconstruction of
+        # what afair happened to know then. Once the operator invalidates an
+        # edge it stays retired in every lens, matching graph_walk semantics.
+        if invalidated_raw is not None:
+            continue
+        valid_from, valid_to = effective.get(row["eid"], (row["valid_from"], row["valid_to"]))
+        if is_currently_valid(valid_from, valid_to, moment)[0]:
+            visible.add(row["eid"])
+    return visible
+
+
 def _hard_neighbors(
-    db: sqlite3.Connection, names: list[str], limit: int = NEIGHBORS_PER_ENTITY
+    db: sqlite3.Connection,
+    names: list[str],
+    limit: int = NEIGHBORS_PER_ENTITY,
+    *,
+    as_of: str | None = None,
 ) -> set[str]:
     out: set[str] = set()
+    moment = _lens_moment(as_of)
     for n in names:
         rows = db.execute(
             """
-            SELECT eo.canonical_name x FROM entity_edges e
-            JOIN entities es ON es.id = e.subject_id
-            JOIN entities eo ON eo.id = e.object_id
-            WHERE LOWER(es.canonical_name) = LOWER(?) AND e.valid_to IS NULL
-            UNION
-            SELECT es2.canonical_name FROM entity_edges e2
-            JOIN entities es2 ON es2.id = e2.subject_id
-            JOIN entities eo2 ON eo2.id = e2.object_id
-            WHERE LOWER(eo2.canonical_name) = LOWER(?) AND e2.valid_to IS NULL
+            SELECT * FROM (
+                SELECT e.id eid, eo.canonical_name x, e.valid_from, e.valid_to,
+                       e.discovered_at, e.confidence,
+                       NULL invalidated_at
+                FROM entity_edges e
+                JOIN entities es ON es.id = e.subject_id
+                JOIN entities eo ON eo.id = e.object_id
+                WHERE LOWER(es.canonical_name) = LOWER(?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edge_invalidations i WHERE i.edge_id = e.id
+                  )
+                UNION ALL
+                SELECT e2.id eid, es2.canonical_name x, e2.valid_from, e2.valid_to,
+                       e2.discovered_at, e2.confidence,
+                       NULL invalidated_at
+                FROM entity_edges e2
+                JOIN entities es2 ON es2.id = e2.subject_id
+                JOIN entities eo2 ON eo2.id = e2.object_id
+                WHERE LOWER(eo2.canonical_name) = LOWER(?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edge_invalidations i2 WHERE i2.edge_id = e2.id
+                  )
+            )
+            ORDER BY confidence DESC, discovered_at DESC, eid ASC
             LIMIT ?
             """,
-            (n, n, limit),
+            (n, n, MAX_HARD_EDGE_SCAN),
         ).fetchall()
-        # UNION inherits the first arm's column alias — every row carries "x".
-        out.update(r["x"] for r in rows)
+        visible = _visible_edge_ids(db, list(rows), moment)
+        added = 0
+        for row in rows:
+            if row["eid"] in visible:
+                before = len(out)
+                out.add(row["x"])
+                added += len(out) > before
+                if added >= limit:
+                    break
     return out
 
 
@@ -176,8 +245,58 @@ def _soft_neighbors(
     return out
 
 
+def _tier1_edge_rows(
+    db: sqlite3.Connection, names: list[str]
+) -> list[sqlite3.Row]:
+    """Return a deterministic, bounded set of incident evidence edges."""
+    by_id: dict[str, sqlite3.Row] = {}
+    for name in names:
+        rows = db.execute(
+            """
+            SELECT * FROM (
+                SELECT e.id eid, e.source_event_id sid,
+                       es.canonical_name s, eo.canonical_name o, ev.created_at ca,
+                       e.valid_from, e.valid_to, e.discovered_at, e.confidence,
+                       NULL invalidated_at
+                FROM entity_edges e
+                JOIN entities es ON es.id = e.subject_id
+                JOIN entities eo ON eo.id = e.object_id
+                JOIN events ev ON ev.id = e.source_event_id
+                WHERE es.canonical_name = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edge_invalidations i WHERE i.edge_id = e.id
+                  )
+                UNION ALL
+                SELECT e2.id eid, e2.source_event_id sid,
+                       es2.canonical_name s, eo2.canonical_name o, ev2.created_at ca,
+                       e2.valid_from, e2.valid_to, e2.discovered_at, e2.confidence,
+                       NULL invalidated_at
+                FROM entity_edges e2
+                JOIN entities es2 ON es2.id = e2.subject_id
+                JOIN entities eo2 ON eo2.id = e2.object_id
+                JOIN events ev2 ON ev2.id = e2.source_event_id
+                WHERE eo2.canonical_name = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edge_invalidations i2 WHERE i2.edge_id = e2.id
+                  )
+            )
+            ORDER BY confidence DESC, discovered_at DESC, eid ASC
+            LIMIT ?
+            """,
+            (name, name, MAX_TIER1_EDGE_SCAN_PER_ENTITY),
+        ).fetchall()
+        for row in rows:
+            by_id.setdefault(row["eid"], row)
+    return list(by_id.values())
+
+
 def events_via_chain(
-    db: sqlite3.Connection, vault_dir: Path, query: str, *, limit: int = MAX_CHAIN_EVENTS
+    db: sqlite3.Connection,
+    vault_dir: Path,
+    query: str,
+    *,
+    limit: int = MAX_CHAIN_EVENTS,
+    as_of: str | None = None,
 ) -> list[Event]:
     """Evidence events connecting the query's entities, best chain first.
 
@@ -204,11 +323,20 @@ def events_via_chain(
         names = _query_entity_names(db, query)
         if not names:
             return []
+        moment = _lens_moment(as_of)
         nbrs: dict[str, set[str]] = {}
         for n in names:
-            nbrs[n] = _hard_neighbors(db, [n], BRIDGE_NEIGHBORS_PER_ENTITY) | _soft_neighbors(
-                vault_dir, [n], BRIDGE_NEIGHBORS_PER_ENTITY
+            hard = _hard_neighbors(
+                db, [n], BRIDGE_NEIGHBORS_PER_ENTITY, as_of=as_of
             )
+            # The sidecar has no historical versions. Present-day
+            # co-occurrence must not leak into an explicit as-of lens.
+            soft = (
+                set()
+                if as_of is not None
+                else _soft_neighbors(vault_dir, [n], BRIDGE_NEIGHBORS_PER_ENTITY)
+            )
+            nbrs[n] = hard | soft
         bridges: set[str] = set()
         for i, a in enumerate(names):
             for b in names[i + 1 :]:
@@ -222,20 +350,9 @@ def events_via_chain(
 
         # Tier 1: edge-evidence events incident to a query entity.
         q_ph = ",".join("?" for _ in names)
-        tier1_rows = db.execute(
-            f"""
-            SELECT e.source_event_id sid, es.canonical_name s, eo.canonical_name o,
-                   ev.created_at ca
-            FROM entity_edges e
-            JOIN entities es ON es.id = e.subject_id
-            JOIN entities eo ON eo.id = e.object_id
-            JOIN events ev ON ev.id = e.source_event_id
-            WHERE e.valid_to IS NULL
-              AND (es.canonical_name IN ({q_ph}) OR eo.canonical_name IN ({q_ph}))
-            """,
-            (*names, *names),
-        ).fetchall()
-        tier1 = list(tier1_rows)
+        tier1_rows = _tier1_edge_rows(db, names)
+        visible_edge_ids = _visible_edge_ids(db, list(tier1_rows), moment)
+        tier1 = [row for row in tier1_rows if row["eid"] in visible_edge_ids]
         pair_freq: dict[tuple[str, str], int] = {}
         for r in tier1:
             pair_freq[(r["s"], r["o"])] = pair_freq.get((r["s"], r["o"]), 0) + 1
@@ -246,7 +363,7 @@ def events_via_chain(
         # — the first assertion established the relation; later ones restate
         # it. Pairs order by score desc, then rarity asc (a 1x-asserted leg
         # is more informative than a 13x hub echo).
-        pairs: dict[tuple[str, str], dict] = {}
+        pairs: dict[tuple[str, str], dict[str, Any]] = {}
         for r in tier1:
             other = r["o"] if r["s"] in names else r["s"]
             # Only two edge shapes count as chain evidence: the direct
@@ -270,7 +387,8 @@ def events_via_chain(
         # answer needs one event per leg, not three echoes of leg one.
         ordered_pairs = [
             d for _k, d in sorted(
-                pairs.items(), key=lambda kv: (-kv[1]["score"], pair_freq[kv[0]])
+                pairs.items(),
+                key=lambda kv: (-kv[1]["score"], pair_freq[kv[0]], kv[0]),
             )
         ]
         for d in ordered_pairs:

@@ -73,6 +73,11 @@ below an advanced cursor. Must exceed the worst mint→commit gap (busy_timeout
 # Worker keys — kept here so tests and workers share one source of truth.
 WORKER_SALIENCE = "salience"
 WORKER_TEMPORAL = "temporal"
+WORKER_TEMPORAL_RECONCILE = "temporal_reconcile:v1"
+"""One-time certificate that the temporal watermark's older range contains
+no missing current-version temporal rows.  A separate marker lets a repaired
+worker audit a legacy cursor once without restoring a full-history scan to
+every steady-state cycle."""
 WORKER_CANONICALIZER = "entity_canonicalizer"
 WORKER_EXTRACTION_RETRY = "extraction_retry"
 

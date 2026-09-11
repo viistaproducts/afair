@@ -510,6 +510,16 @@ class RecallCoverage(BaseModel):
     surfacing tentative beliefs alongside the memories — treat them as guesses,
     not settled fact. The edges are still shown (recall honesty), and each is
     reviewable through the recall(decide=...) loop."""
+    historical_fulfilled_hits: int = Field(
+        default=0,
+        description=(
+            "Returned chain-evidence commitments already marked fulfilled; "
+            "historical evidence, never open work or live priority."
+        ),
+    )
+    """Count of returned chain-evidence commitments already marked fulfilled.
+    These records explain completed history and must never be treated as open
+    work or live priority."""
 
 
 class ProposedCorrectionView(BaseModel):

@@ -35,6 +35,7 @@ import structlog
 
 from .agents.binder import find_and_record_links
 from .agents.embedding import EmbeddingError, embed_text, serialize_vector
+from .agents.extraction_retry import provider_in_cooldown
 from .agents.extractor import _embedding_text_for_event, extract_sync
 from .agents.interpretation import read_latest_interpretation
 from .mcp.context import ServerContext, clear_context, set_context
@@ -162,7 +163,12 @@ def backfill_vectors_and_links(*, dry_run: bool = False) -> dict[str, int]:
     return stats
 
 
-def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
+def reprocess_failed_extractions(
+    *,
+    dry_run: bool = False,
+    max_events: int | None = None,
+    include_missing: bool = True,
+) -> dict[str, int]:
     """Re-run the Extractor on events whose latest interpretation failed
     (or are missing one entirely).
 
@@ -173,8 +179,16 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
     re-run automatically supersedes the old failure for recall purposes.
 
     The failed row stays in the table as audit trail — exactly what I3
-    is designed to support.
+    is designed to support.  ``max_events`` bounds an operator recovery
+    batch.  ``include_missing=False`` narrows incident recovery to events whose
+    latest extractor interpretation actually failed, leaving historical
+    no-interpretation events untouched.  Before every real LLM call, the
+    optional provider-health guard is checked; resource pressure or a provider
+    cooldown stops the batch without consuming another event attempt.
     """
+    if max_events is not None and max_events <= 0:
+        raise ValueError("max_events must be positive")
+
     settings = load_settings()
     _install_vault_key(settings)
     db = open_db(settings.vault_dir, embedding_dim=settings.embedding_dim)
@@ -201,12 +215,25 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
         "events_reprocessed": 0,
         "events_still_failing": 0,
         "events_with_no_prior_interp": 0,
+        "events_attempted": 0,
+        "stopped_limit": 0,
+        "stopped_provider_unavailable": 0,
     }
 
     log.info("reprocess.start", dry_run=dry_run, model=settings.extractor_model)
 
     try:
-        for event in iter_events(db, order="asc"):
+        # ``extract_sync`` writes through its own SQLite connection.  Do not
+        # keep iter_events' SELECT cursor open while those writes happen: in
+        # WAL mode the active cursor pins this connection to its old snapshot,
+        # making the verification query below miss a committed success and
+        # emit a false ``events_still_failing`` receipt.  Materialize only the
+        # lightweight identifiers first so the read statement is fully closed
+        # before the first mutation, without retaining event payloads in RAM.
+        event_refs = [
+            (event.id, event.content_hash) for event in iter_events(db, order="asc")
+        ]
+        for event_id, event_hash in event_refs:
             stats["events_total"] += 1
 
             # Decide whether to reprocess this event.
@@ -217,12 +244,12 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
                 ORDER BY produced_at DESC, version DESC
                 LIMIT 1
                 """,
-                (event.content_hash,),
+                (event_hash,),
             ).fetchone()
 
             if row is None:
                 stats["events_with_no_prior_interp"] += 1
-                needs_reprocess = True
+                needs_reprocess = include_missing
             else:
                 extraction = json.loads(row["extraction"])
                 if extraction.get("status") == "failed":
@@ -234,14 +261,26 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
             if not needs_reprocess:
                 continue
 
+            if max_events is not None and stats["events_attempted"] >= max_events:
+                stats["stopped_limit"] = 1
+                break
+
+            # A cooldown or host-resource denial is evidence about the
+            # provider, not the event.  Stop before extract_sync can append a
+            # new failed interpretation and consume another retry attempt.
+            if not dry_run and provider_in_cooldown():
+                stats["stopped_provider_unavailable"] = 1
+                break
+
+            stats["events_attempted"] += 1
             if dry_run:
                 stats["events_reprocessed"] += 1
                 continue
 
             try:
-                extract_sync(event.id)
+                extract_sync(event_id)
             except Exception as e:
-                log.warning("reprocess.error", event_id=event.id, error=str(e))
+                log.warning("reprocess.error", event_id=event_id, error=str(e))
                 stats["events_still_failing"] += 1
                 continue
 
@@ -253,7 +292,7 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
                 ORDER BY produced_at DESC, version DESC
                 LIMIT 1
                 """,
-                (event.content_hash,),
+                (event_hash,),
             ).fetchone()
             if row2 is None:
                 stats["events_still_failing"] += 1
@@ -263,7 +302,7 @@ def reprocess_failed_extractions(*, dry_run: bool = False) -> dict[str, int]:
                 stats["events_still_failing"] += 1
             else:
                 stats["events_reprocessed"] += 1
-                log.info("reprocess.success", event_id=event.id)
+                log.info("reprocess.success", event_id=event_id)
     finally:
         clear_context()
 
@@ -405,8 +444,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("backfill", help="embed + bind missing events")
     sub.add_parser("backfill-dry", help="report what backfill would change")
-    sub.add_parser("reprocess", help="re-extract events with failed interpretations")
-    sub.add_parser("reprocess-dry", help="report what reprocess would change")
+    for command, help_text in (
+        ("reprocess", "re-extract events with failed interpretations"),
+        ("reprocess-dry", "report what reprocess would change"),
+    ):
+        reprocess = sub.add_parser(command, help=help_text)
+        reprocess.add_argument(
+            "--max-events",
+            type=int,
+            default=None,
+            help="bound this recovery batch to N failed events",
+        )
+        reprocess.add_argument(
+            "--failed-only",
+            action="store_true",
+            help="skip historical events that have no extractor interpretation",
+        )
 
     switch = sub.add_parser(
         "switch-embedding-model",
@@ -426,7 +479,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command in {"reprocess", "reprocess-dry"}:
         result = reprocess_failed_extractions(  # type: ignore[assignment]
-            dry_run=args.command.endswith("-dry")
+            dry_run=args.command.endswith("-dry"),
+            max_events=args.max_events,
+            include_missing=not args.failed_only,
         )
     elif args.command == "switch-embedding-model":
         result = switch_embedding_model(

@@ -19,7 +19,7 @@ from afair.mcp.schemas import (
     RememberContentInput,
     TextContent,
 )
-from afair.substrate import open_db
+from afair.substrate import open_db, write_event_temporal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -764,3 +764,607 @@ def test_recall_negative_pending_limit_is_bounded(ctx: ServerContext) -> None:
         _seed_retype_proposal(ctx, f"neg{i}.team")
     r = handlers.recall(pending_limit=-5)
     assert r.pending_corrections == []  # bounded, not "everything minus 5"
+
+
+def _event_for_chain_test(event_id: str):
+    from afair.substrate.events import Event
+
+    return Event(
+        id=event_id,
+        content_hash=f"sha256:{event_id}",
+        created_at="2026-08-17T12:00:00+00:00",
+        origin="agent",
+        kind="remember",
+        payload={"content_type": "text", "text": event_id},
+        parent_hashes=None,
+        schema_version=1,
+    )
+
+
+def _remember_temporal_chain_event(
+    ctx: ServerContext,
+    label: str,
+    *,
+    temporal_class: str,
+    closure_state: str | None,
+):
+    result = handlers.remember(content=TextContent(type="text", text=label))
+    event = handlers.read_event_by_id(ctx.db, result.event_id)
+    assert event is not None
+    write_event_temporal(
+        ctx.db,
+        event_id=event.id,
+        event_hash=event.content_hash,
+        temporal_class=temporal_class,
+        closure_state=closure_state,
+        confidence=1.0,
+        computed_by=f"evidence-role-{event.id}",
+    )
+    return event
+
+
+def test_chain_evidence_first_uses_four_chain_order_without_injection() -> None:
+    events = [_event_for_chain_test(value) for value in ("e5", "e1", "e2", "e3", "e4", "e2")]
+    chain = [_event_for_chain_test(value) for value in ("e2", "missing", "e4", "e1", "e3")]
+
+    ordered = handlers._chain_evidence_first(events, chain)
+
+    assert [event.id for event in ordered] == ["e2", "e4", "e1", "e3", "e5"]
+    assert "missing" not in {event.id for event in ordered}
+
+
+def test_chain_evidence_first_empty_chain_is_noop() -> None:
+    events = [_event_for_chain_test("e1"), _event_for_chain_test("e2")]
+    assert handlers._chain_evidence_first(events, []) is events
+
+
+def test_article_active_historical_rest_order_has_fixed_shared_budgets() -> None:
+    syntheses = [
+        _event_for_chain_test(f"synthesis-{index}").model_copy(
+            update={"kind": handlers.LIVING_SYNTHESIS_KIND}
+        )
+        for index in range(5)
+    ]
+    active = [_event_for_chain_test(f"active-{index}") for index in range(5)]
+    historical = [_event_for_chain_test(f"historical-{index}") for index in range(3)]
+    rest = [_event_for_chain_test(f"rest-{index}") for index in range(2)]
+    events = [rest[0], *syntheses, *active, *historical, rest[1]]
+
+    ordered = handlers._article_first_order(
+        events,
+        active_chain_hits=active,
+        historical_chain_hits=historical,
+    )
+
+    expected_prefix = [*syntheses[:4], *active[:4], *historical[:2]]
+    assert ordered[:10] == expected_prefix
+    assert [event.id for event in ordered[10:]] == [
+        rest[0].id,
+        syntheses[4].id,
+        active[4].id,
+        historical[2].id,
+        rest[1].id,
+    ]
+    assert len({event.id for event in ordered}) == len(ordered) == len(events)
+
+
+def test_reserve_chain_candidates_appends_four_without_evicting_pool() -> None:
+    direct = [_event_for_chain_test(f"direct-{index}") for index in range(9)]
+    chain = [_event_for_chain_test(f"chain-{index}") for index in range(5)]
+
+    reserved = handlers._reserve_chain_candidates(direct, chain, limit=9)
+
+    assert len(reserved) == 13
+    assert [event.id for event in reserved[-4:]] == [event.id for event in chain[:4]]
+    assert [event.id for event in reserved[:9]] == [event.id for event in direct]
+    assert chain[4].id not in {event.id for event in reserved}
+
+
+def test_mixed_chain_roles_keep_active_before_bounded_fulfilled_and_page_stably(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = [
+        _remember_temporal_chain_event(
+            ctx,
+            f"open commitment {index}",
+            temporal_class="commitment",
+            closure_state="open",
+        )
+        for index in range(5)
+    ]
+    fulfilled = [
+        _remember_temporal_chain_event(
+            ctx,
+            f"fulfilled commitment {index}",
+            temporal_class="commitment",
+            closure_state="fulfilled",
+        )
+        for index in range(3)
+    ]
+    superseded = _remember_temporal_chain_event(
+        ctx,
+        "superseded chain source",
+        temporal_class="superseded",
+        closure_state="superseded",
+    )
+    invalidated = _remember_temporal_chain_event(
+        ctx,
+        "invalidated chain source",
+        temporal_class="commitment",
+        closure_state="open",
+    )
+    handlers.remember(
+        content=TextContent(type="text", text="authoritative replacement"),
+        invalidates=[invalidated.content_hash],
+    )
+    direct = []
+    for index in range(12):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"direct evidence {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        direct.append(event)
+
+    # Fulfilled is raw rank 1 while the first open commitment is raw rank 5.
+    # The final roles must still put active work first and cap history at two.
+    chain = [
+        fulfilled[0],
+        superseded,
+        invalidated,
+        fulfilled[1],
+        active[0],
+        active[1],
+        fulfilled[2],
+        active[2],
+        active[3],
+        active[4],
+    ]
+    monkeypatch.setattr(handlers, "search_fts", lambda *_a, limit, **_k: direct[:limit])
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: chain)
+    chain_rrf_ids: list[str] = []
+    original_rrf = handlers.rrf_merge
+
+    def capture_rrf(left, right, **kwargs):
+        chain_rrf_ids.extend(event.id for event in right)
+        return original_rrf(left, right, **kwargs)
+
+    monkeypatch.setattr(handlers, "rrf_merge", capture_rrf)
+
+    page1 = handlers.recall(query="mixed chain roles", depth="shallow", limit=6)
+    assert page1.next_cursor is not None
+    page2 = handlers.recall(
+        query="mixed chain roles", depth="shallow", limit=6, cursor=page1.next_cursor
+    )
+    combined = [hit.event_id for hit in page1.hits + page2.hits]
+    one_page = handlers.recall(query="mixed chain roles", depth="shallow", limit=12)
+
+    assert [hit.event_id for hit in page1.hits] == [
+        *[event.id for event in active[:4]],
+        *[event.id for event in fulfilled[:2]],
+    ]
+    assert combined == [hit.event_id for hit in one_page.hits]
+    assert len(combined) == len(set(combined))
+    assert superseded.id not in combined
+    assert invalidated.id not in combined
+    assert fulfilled[2].id not in combined
+    assert not {event.id for event in fulfilled}.intersection(chain_rrf_ids)
+    assert page1.coverage is not None
+    assert page1.coverage.historical_fulfilled_hits == 2
+    assert any("not as open work" in caveat for caveat in page1.coverage.caveats)
+
+
+def test_fulfilled_direct_overlap_never_enters_any_rrf_arm(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fulfilled = [
+        _remember_temporal_chain_event(
+            ctx,
+            f"rrf fulfilled {index}",
+            temporal_class="commitment",
+            closure_state="fulfilled",
+        )
+        for index in range(3)
+    ]
+    active = _remember_temporal_chain_event(
+        ctx,
+        "rrf active survivor",
+        temporal_class="commitment",
+        closure_state="open",
+    )
+    direct_result = handlers.remember(
+        content=TextContent(type="text", text="rrf ordinary direct")
+    )
+    direct = handlers.read_event_by_id(ctx.db, direct_result.event_id)
+    assert direct is not None
+    ctx.semantic_recall_enabled = True
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: [*fulfilled, active])
+    monkeypatch.setattr(
+        handlers,
+        "search_fts",
+        lambda *_a, **_k: [fulfilled[0], direct],
+    )
+    monkeypatch.setattr(
+        handlers,
+        "_events_via_entity_match",
+        lambda *_a, **_k: [fulfilled[1], direct],
+    )
+    monkeypatch.setattr(
+        handlers,
+        "search_vec",
+        lambda *_a, **_k: [fulfilled[2], direct],
+    )
+    monkeypatch.setattr(handlers, "embed_query", lambda **_kwargs: [0.1, 0.2])
+    original_rrf = handlers.rrf_merge
+    every_rrf_id: list[str] = []
+
+    def capture_rrf(left, right, **kwargs):
+        every_rrf_id.extend(event.id for event in [*left, *right])
+        return original_rrf(left, right, **kwargs)
+
+    monkeypatch.setattr(handlers, "rrf_merge", capture_rrf)
+
+    result = handlers.recall(query="rrf evidence roles", depth="normal", limit=5)
+
+    assert not {event.id for event in fulfilled}.intersection(every_rrf_id)
+    assert active.id in every_rrf_id
+    assert result.hits[0].event_id == active.id
+
+
+def test_all_fulfilled_overlaps_are_removed_before_and_after_deep_graph(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fulfilled = [
+        _remember_temporal_chain_event(
+            ctx,
+            f"deep overlap fulfilled {index}",
+            temporal_class="commitment",
+            closure_state="fulfilled",
+        )
+        for index in range(4)
+    ]
+    active = _remember_temporal_chain_event(
+        ctx,
+        "deep overlap active",
+        temporal_class="commitment",
+        closure_state="open",
+    )
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: [*fulfilled, active])
+    monkeypatch.setattr(handlers, "search_fts", lambda *_a, **_k: [*fulfilled, active])
+    monkeypatch.setattr(
+        handlers, "_events_via_entity_match", lambda *_a, **_k: list(fulfilled)
+    )
+    graph_seed_ids: list[str] = []
+    mmr_input_ids: list[str] = []
+
+    def reinject_from_graph(events, *_args, **_kwargs):
+        graph_seed_ids.extend(event.id for event in events)
+        return [*events, *fulfilled], None
+
+    def capture_mmr(events, *, limit):
+        mmr_input_ids.extend(event.id for event in events)
+        return events[:limit]
+
+    monkeypatch.setattr(handlers, "_expand_via_graph", reinject_from_graph)
+    monkeypatch.setattr(handlers, "_diversify", capture_mmr)
+
+    result = handlers.recall(query="deep historical roles", depth="deep", limit=6)
+    result_ids = [hit.event_id for hit in result.hits]
+    fulfilled_ids = {event.id for event in fulfilled}
+
+    assert fulfilled_ids.isdisjoint(graph_seed_ids)
+    assert fulfilled_ids.isdisjoint(mmr_input_ids)
+    assert result_ids == [active.id, fulfilled[0].id, fulfilled[1].id]
+    assert fulfilled[2].id not in result_ids
+    assert fulfilled[3].id not in result_ids
+
+
+def test_historical_filter_overfetch_preserves_cursor_and_active_windows(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fulfilled = [
+        _remember_temporal_chain_event(
+            ctx,
+            f"backend history {index}",
+            temporal_class="commitment",
+            closure_state="fulfilled",
+        )
+        for index in range(3)
+    ]
+    active = []
+    for index in range(10):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"backend active {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        active.append(event)
+    backend = [*fulfilled, *active]
+    requested_limits: list[int] = []
+
+    def bounded_backend(*_args, limit, **_kwargs):
+        requested_limits.append(limit)
+        return backend[:limit]
+
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: fulfilled)
+    monkeypatch.setattr(handlers, "search_fts", bounded_backend)
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
+
+    page1 = handlers.recall(query="bounded backend", depth="shallow", limit=5)
+    assert page1.next_cursor is not None
+    page2 = handlers.recall(
+        query="bounded backend", depth="shallow", limit=5, cursor=page1.next_cursor
+    )
+    one_page = handlers.recall(query="bounded backend", depth="shallow", limit=10)
+
+    combined = [hit.event_id for hit in page1.hits + page2.hits]
+    assert combined == [hit.event_id for hit in one_page.hits]
+    assert combined == [fulfilled[0].id, fulfilled[1].id, *[event.id for event in active[:8]]]
+    assert len(combined) == len(set(combined))
+    assert requested_limits == [9, 14, 14]
+
+
+def test_expired_chain_reservation_does_not_skip_or_duplicate_cursor_pages(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    direct = []
+    for index in range(12):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"current page event {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        direct.append(event)
+    chain = []
+    for index in range(4):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"expired chain event {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        chain.append(event)
+        write_event_temporal(
+            ctx.db,
+            event_id=event.id,
+            event_hash=event.content_hash,
+            temporal_class="one_off",
+            relevance_horizon="2025-01-01T00:00:00+00:00",
+            confidence=1.0,
+            computed_by="cursor-regression-v1",
+        )
+
+    monkeypatch.setattr(
+        handlers,
+        "search_fts",
+        lambda *_args, limit, **_kwargs: direct[:limit],
+    )
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: chain)
+
+    page1 = handlers.recall(query="chain evidence", depth="shallow", limit=5)
+    assert page1.next_cursor is not None
+    page2 = handlers.recall(
+        query="chain evidence", depth="shallow", limit=5, cursor=page1.next_cursor
+    )
+
+    ids1 = [hit.event_id for hit in page1.hits]
+    ids2 = [hit.event_id for hit in page2.hits]
+    assert ids1 == [event.id for event in direct[:5]]
+    assert ids2 == [event.id for event in direct[5:10]]
+    assert set(ids1).isdisjoint(ids2)
+
+
+def test_chain_promotion_keeps_valid_decaying_and_recurring_evidence(
+    ctx: ServerContext,
+) -> None:
+    events = []
+    for index, temporal_class in enumerate(("decaying", "recurring")):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"still valid chain {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        events.append(event)
+        write_event_temporal(
+            ctx.db,
+            event_id=event.id,
+            event_hash=event.content_hash,
+            temporal_class=temporal_class,
+            event_time="2025-01-01T00:00:00+00:00" if temporal_class == "recurring" else None,
+            recurrence_rule="FREQ=YEARLY" if temporal_class == "recurring" else None,
+            confidence=1.0,
+            computed_by="promotion-live-regression-v1",
+        )
+
+    promoted = handlers._promotable_chain_hits(events, ctx.db)
+
+    assert [event.id for event in promoted] == [event.id for event in events]
+
+
+def test_far_recurring_chain_prefix_is_stable_across_cursor_pages(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    direct = []
+    for index in range(10):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"recurring cursor current {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        direct.append(event)
+    chain = []
+    for index in range(4):
+        result = handlers.remember(
+            content=TextContent(type="text", text=f"far recurring chain {index}")
+        )
+        event = handlers.read_event_by_id(ctx.db, result.event_id)
+        assert event is not None
+        chain.append(event)
+        write_event_temporal(
+            ctx.db,
+            event_id=event.id,
+            event_hash=event.content_hash,
+            temporal_class="recurring",
+            event_time="2025-01-01T00:00:00+00:00",
+            recurrence_rule="FREQ=YEARLY",
+            confidence=1.0,
+            computed_by="recurring-cursor-regression-v1",
+        )
+
+    monkeypatch.setattr(
+        handlers, "search_fts", lambda *_args, limit, **_kwargs: direct[:limit]
+    )
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: chain)
+
+    page1 = handlers.recall(query="recurring evidence", depth="shallow", limit=5)
+    assert page1.next_cursor is not None
+    page2 = handlers.recall(
+        query="recurring evidence", depth="shallow", limit=5, cursor=page1.next_cursor
+    )
+    ids1 = [hit.event_id for hit in page1.hits]
+    ids2 = [hit.event_id for hit in page2.hits]
+
+    assert ids1[:4] == [event.id for event in chain]
+    assert set(ids1).isdisjoint(ids2)
+    assert ids1 + ids2 == [event.id for event in chain] + [event.id for event in direct[:6]]
+
+
+def test_periodic_with_unusable_recurrence_is_not_promoted(
+    ctx: ServerContext,
+) -> None:
+    result = handlers.remember(
+        content=TextContent(type="text", text="stale malformed periodic chain")
+    )
+    event = handlers.read_event_by_id(ctx.db, result.event_id)
+    assert event is not None
+    write_event_temporal(
+        ctx.db,
+        event_id=event.id,
+        event_hash=event.content_hash,
+        temporal_class="periodic",
+        event_time="2025-01-01T00:00:00+00:00",
+        relevance_horizon="2025-01-01T00:00:00+00:00",
+        recurrence_rule="FREQ=BOGUS",
+        confidence=1.0,
+        computed_by="bad-periodic-regression-v1",
+    )
+
+    assert handlers._promotable_chain_hits([event], ctx.db) == []
+
+
+def test_malformed_temporal_record_is_neither_active_nor_historical(
+    ctx: ServerContext,
+) -> None:
+    event = _remember_temporal_chain_event(
+        ctx,
+        "malformed closure chain",
+        temporal_class="commitment",
+        closure_state="not-a-state",
+    )
+
+    active, historical = handlers._partition_chain_evidence([event], ctx.db)
+
+    assert active == []
+    assert historical == []
+
+
+@pytest.mark.parametrize(
+    ("verbosity", "depth"),
+    [("compact", "shallow"), ("standard", "shallow"), ("full", "shallow"), ("full", "deep")],
+)
+def test_fulfilled_historical_evidence_exposes_closure_in_every_lens(
+    ctx: ServerContext,
+    monkeypatch: pytest.MonkeyPatch,
+    verbosity: str,
+    depth: str,
+) -> None:
+    fulfilled = _remember_temporal_chain_event(
+        ctx,
+        f"fulfilled evidence {verbosity} {depth}",
+        temporal_class="commitment",
+        closure_state="fulfilled",
+    )
+    graph_seed_ids: list[str] = []
+
+    def capture_graph(events, *_args, **_kwargs):
+        graph_seed_ids.extend(event.id for event in events)
+        return events, None
+
+    # It also matches the direct arm: deep must still remove the chain-role
+    # historical event before graph expansion, then reinsert it afterward.
+    monkeypatch.setattr(handlers, "search_fts", lambda *_a, **_k: [fulfilled])
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: [fulfilled])
+    monkeypatch.setattr(handlers, "_expand_via_graph", capture_graph)
+
+    result = handlers.recall(
+        query="completed historical evidence",
+        depth=depth,
+        verbosity=verbosity,
+        limit=4,
+    )
+
+    assert [hit.event_id for hit in result.hits] == [fulfilled.id]
+    assert result.hits[0].interpretation is not None
+    assert result.hits[0].interpretation["temporal_class"] == "commitment"
+    assert result.hits[0].interpretation["closure_state"] == "fulfilled"
+    assert result.coverage is not None
+    assert result.coverage.historical_fulfilled_hits == 1
+    if depth == "deep":
+        assert fulfilled.id not in graph_seed_ids
+
+    truth = handlers.recall(by_id=fulfilled.id, verbosity="compact")
+    assert truth.hits[0].interpretation is not None
+    assert truth.hits[0].interpretation["closure_state"] == "fulfilled"
+
+
+def test_recall_hoists_four_existing_chain_hits_in_chain_order(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = []
+    for value in ("e1", "e2", "e3", "e4", "e5"):
+        result = handlers.remember(content=TextContent(type="text", text=f"chain {value}"))
+        ids.append(result.event_id)
+    events = [handlers.read_event_by_id(ctx.db, event_id) for event_id in ids]
+    assert all(event is not None for event in events)
+    typed_events = [event for event in events if event is not None]
+    by_id = {event.id: event for event in typed_events}
+    direct = [by_id[ids[index]] for index in (4, 0, 1, 2, 3)]
+    chain = [by_id[ids[index]] for index in (1, 3, 2, 0)]
+    monkeypatch.setattr(handlers, "search_fts", lambda *_args, **_kwargs: direct)
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_args, **_kwargs: chain)
+
+    result = handlers.recall(query="chain evidence", depth="shallow", limit=5)
+
+    assert [hit.event_id for hit in result.hits[:4]] == [event.id for event in chain]
+
+
+def test_recall_does_not_reserve_invalidated_chain_source(
+    ctx: ServerContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    direct_ids = []
+    for index in range(6):
+        result = handlers.remember(content=TextContent(type="text", text=f"current {index}"))
+        direct_ids.append(result.event_id)
+    chain_result = handlers.remember(
+        content=TextContent(type="text", text="superseded chain evidence")
+    )
+    chain_event = handlers.read_event_by_id(ctx.db, chain_result.event_id)
+    direct = [handlers.read_event_by_id(ctx.db, event_id) for event_id in direct_ids]
+    assert chain_event is not None and all(event is not None for event in direct)
+    handlers.remember(
+        content=TextContent(type="text", text="chain evidence was superseded"),
+        invalidates=[chain_result.content_hash],
+    )
+    monkeypatch.setattr(
+        handlers, "search_fts", lambda *_args, **_kwargs: [e for e in direct if e is not None]
+    )
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(handlers, "events_via_chain", lambda *_args, **_kwargs: [chain_event])
+
+    result = handlers.recall(query="current chain", depth="shallow", limit=6)
+
+    assert chain_result.event_id not in {hit.event_id for hit in result.hits}

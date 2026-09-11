@@ -88,7 +88,8 @@ from ulid import ULID
 from ..substrate import pipeline_events as pe
 from ..substrate.kinds import ONTOLOGY_PROPOSAL_ID_PREFIX, live_kinds, resolve_kind_batch
 from .cold_path import ColdPathWorker
-from .llm import LLMError, call_tool
+from .extraction_retry import provider_in_cooldown
+from .llm import LLMError, LLMRateLimit, call_tool
 from .tunable_registry import TunableRegistry
 from .untrusted import UNTRUSTED_CONTENT_DIRECTIVE, escape_for_log, wrap_untrusted
 
@@ -781,6 +782,7 @@ class SchemaEvolver(ColdPathWorker):
             "skipped_dedup": 0,
             "skipped_cooldown": 0,
             "rejected_backstop": 0,
+            "provider_deferred": False,
         }
 
         usage = kind_usage_distribution(conn)
@@ -814,6 +816,8 @@ class SchemaEvolver(ColdPathWorker):
                 conn, candidate, now=now, stats=stats, model=model, api_key=api_key
             )
             if final is None:
+                if stats["provider_deferred"]:
+                    break
                 continue
             with conn:
                 if _insert_proposal(conn, final, now=now):
@@ -863,11 +867,37 @@ class SchemaEvolver(ColdPathWorker):
             return None
         if stats["llm_calls"] >= MAX_LLM_CALLS_PER_CYCLE:
             return None
+        # Check the same canonical provider/resource signal as the warm-path
+        # extractor immediately before every LLM call. A denial consumes no
+        # LLM-call/error budget and ends the outer candidate loop.
+        if provider_in_cooldown():
+            stats["provider_deferred"] = True
+            log.info(
+                "schema_evolver.provider_deferred",
+                action=candidate.action,
+                subject_slug=candidate.subject_slug,
+                model=model,
+            )
+            return None
         if stats["llm_calls"] > 0:
             time.sleep(INTER_CALL_SLEEP_SECONDS)
         stats["llm_calls"] += 1
         try:
             draft = _draft_add_proposal(candidate, model=model, api_key=api_key)
+        except LLMRateLimit as e:
+            # The provider rejected this after a green preflight. Preserve the
+            # call budget for the next naturally scheduled cycle and signal the
+            # outer loop to stop instead of fanning the denial across candidates.
+            stats["llm_calls"] -= 1
+            stats["provider_deferred"] = True
+            log.info(
+                "schema_evolver.provider_deferred",
+                action=candidate.action,
+                subject_slug=candidate.subject_slug,
+                model=model,
+                error=str(e),
+            )
+            return None
         except LLMError as e:
             log.warning("schema_evolver.llm_error", error=str(e))
             stats["llm_errors"] += 1
@@ -896,7 +926,8 @@ class SchemaEvolver(ColdPathWorker):
                 f"candidates={stats['candidates']} proposals={stats['proposals']} "
                 f"llm_calls={stats['llm_calls']} rejected_backstop={stats['rejected_backstop']} "
                 f"skipped_dedup={stats['skipped_dedup']} "
-                f"skipped_cooldown={stats['skipped_cooldown']}"
+                f"skipped_cooldown={stats['skipped_cooldown']} "
+                f"provider_deferred={stats['provider_deferred']}"
             ),
         )
 

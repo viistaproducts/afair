@@ -110,7 +110,7 @@ from .cold_path import ColdPathWorker
 from .entity_articles import ENTITY_ARTICLE_KIND
 from .interpretation import write_interpretation
 from .invalidation import INVALIDATE_KIND
-from .llm import LLMError, call_tool
+from .llm import LLMError, LLMRateLimit, call_tool
 from .untrusted import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 
 if TYPE_CHECKING:
@@ -742,6 +742,12 @@ def _canonicalize_one_event(
                         last_llm_call=last_llm_call,
                         stats=stats,
                     )
+                except LLMRateLimit:
+                    # A provider/resource 429 is cycle-global backpressure,
+                    # not evidence that this homonym should become a new
+                    # entity. Let the scheduler stop this cycle immediately
+                    # instead of fanning the same denial across later names.
+                    raise
                 except LLMError as e:
                     log.warning(
                         "entity_canonicalizer.llm_error",
@@ -878,6 +884,11 @@ def _canonicalize_one_event(
                                 confidence=verdict2.confidence,
                             )
                             continue
+            except LLMRateLimit:
+                # A provider/resource 429 is cycle-global backpressure, not a
+                # failed candidate judgment. Propagate it so the scheduler
+                # stops before later candidates repeat the guaranteed denial.
+                raise
             except LLMError as e:
                 log.warning(
                     "entity_canonicalizer.llm_error",

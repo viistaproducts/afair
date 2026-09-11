@@ -48,23 +48,28 @@ import structlog
 
 from ..substrate import watermarks
 from .cold_path import ColdPathWorker
-from .interpretation import read_latest_interpretation
+from .interpretation import PROVIDER_DEFERRED_ERROR_TYPE, read_latest_interpretation
 
 if TYPE_CHECKING:
     import sqlite3
+    from datetime import datetime, tzinfo
 
     from ..settings import Settings
 
 log = structlog.get_logger(__name__)
 
 
-TRANSIENT_ERROR_TYPES: frozenset[str] = frozenset({"llm_timeout", "llm_rate_limit"})
+TRANSIENT_ERROR_TYPES: frozenset[str] = frozenset(
+    {"llm_timeout", "llm_rate_limit", PROVIDER_DEFERRED_ERROR_TYPE}
+)
 """Failed-extraction ``error_type`` values worth retrying automatically.
 
 Deliberately conservative: only errors where the input is fine and the
-provider hiccupped. The generic ``llm_error`` bucket is excluded because
-it mixes transient 5xx with deterministic request errors (e.g. context
-length) — those go through ``admin reprocess`` after a fix instead.
+provider hiccupped. ``provider_deferred`` is a non-budget operational marker:
+the warm path preflighted a closed provider/resource gate and made no LLM call.
+The generic ``llm_error`` bucket is excluded because it mixes transient 5xx
+with deterministic request errors (e.g. context length) — those go through
+``admin reprocess`` after a fix instead.
 """
 
 MAX_EXTRACTION_RETRIES = 3
@@ -95,6 +100,24 @@ against the EVENT when the provider was actually willing to serve it.
 Fail-open by design: endpoint unset, unreachable, or malformed → behave
 exactly as before this guard existed."""
 
+PROVIDER_LOCAL_TZ_ENV = "AFAIR_PROVIDER_LOCAL_TZ"
+"""IANA zone of the host that WRITES ``cooldown_bis`` (e.g. ``Europe/Vienna``).
+
+Only consulted for the legacy wire format. Until 2026-09 the abo bridge
+stored a bare local wall clock (``2026-09-09T05:30:10.952366``). afair runs
+containerised with no ``TZ``, i.e. in UTC, and compared that string against
+its own wall clock — so a 45-minute pause read as 165 minutes and all seven
+``provider_in_cooldown`` call sites stayed parked long after the provider had
+recovered (measured 2026-09-09 06:36 CEST: bridge deadline 05:30 local =
+03:30 UTC, container clock 04:36 UTC → still "in cooldown").
+
+The bridge now emits an explicit UTC offset, which makes this variable
+unnecessary. It stays as the fallback knob for a bare value written by an
+older bridge: set it and such values are read in the WRITER's zone. Left
+unset, a bare value is read in the READER's own local zone — exactly the
+pre-2026-09 behaviour, and correct whenever writer and reader share a host.
+An unknown zone name is ignored rather than silently treated as UTC."""
+
 REAPER_GRACE_SECONDS = 3600
 """An extraction with no terminal pipeline stage after this long is
 considered orphaned (its extractor thread died mid-flight) and gets
@@ -112,8 +135,14 @@ pre-observability history and stays untouched."""
 
 
 def provider_in_cooldown() -> bool:
-    """True iff the configured provider health endpoint reports an active
-    cooldown. Fail-open: no endpoint / any error / no parseable field → False.
+    """True iff the configured provider endpoint is temporarily unavailable.
+
+    Subscription cooldowns and a fail-closed host resource gate are equivalent
+    from the retry worker's point of view: neither says anything about the
+    event, so neither may consume the event's finite retry budget.  The local
+    abo bridge reports the latter as ``resource_admission.allowed=false``.
+    Fail-open remains deliberate for an unset, unreachable, or malformed
+    endpoint so this optional observability hook cannot park the worker.
 
     Read via a plain 2s urllib call, not the LLM client stack — this must
     never block or throw into the worker loop.
@@ -121,7 +150,6 @@ def provider_in_cooldown() -> bool:
     import json as _json
     import os
     import urllib.request
-    from datetime import datetime
 
     url = os.environ.get(PROVIDER_HEALTH_ENV, "").strip()
     if not url:
@@ -129,13 +157,76 @@ def provider_in_cooldown() -> bool:
     try:
         with urllib.request.urlopen(url, timeout=2) as r:
             data = _json.loads(r.read().decode("utf-8", errors="replace"))
-        bis = data.get("cooldown_bis")
-        if not isinstance(bis, str) or not bis:
-            return False
-        # The bridge writes naive local ISO timestamps; compare naively.
-        return datetime.now().isoformat() < bis
+        admission = data.get("resource_admission")
+        if isinstance(admission, dict) and admission.get("allowed") is False:
+            return True
+        return _cooldown_active(data.get("cooldown_bis"))
     except Exception:
         return False
+
+
+def _writer_timezone() -> tzinfo | None:
+    """Zone of the host that wrote a legacy bare ``cooldown_bis``, if known."""
+    import os
+
+    name = os.environ.get(PROVIDER_LOCAL_TZ_ENV, "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:
+        # A typo must not silently become UTC — that is the very bug Z1 fixes.
+        log.warning("provider_cooldown.unknown_writer_timezone", name=name)
+        return None
+
+
+def _parse_cooldown_deadline(raw: object) -> datetime | None:
+    """Turn a bridge ``cooldown_bis`` value into an aware deadline, or None.
+
+    Accepts both wire formats: an explicit offset (``…+02:00`` / ``…Z``) is
+    absolute and read as-is; a bare wall clock is attached to the writer's
+    zone (``PROVIDER_LOCAL_TZ_ENV``) or, absent that, to the reader's own
+    local zone. Anything unparseable yields None so the caller can fail open.
+    """
+    from datetime import datetime
+
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text[-1] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        return moment
+    zone = _writer_timezone()
+    # ``replace`` keeps the wall clock and binds it to the writer's rules
+    # (DST included); ``astimezone`` on a naive value binds it to the
+    # reader's. Both resolve an ambiguous autumn hour via fold=0, i.e. the
+    # earlier offset — a pause then ends too early at worst, never too late.
+    return moment.replace(tzinfo=zone) if zone is not None else moment.astimezone()
+
+
+def _cooldown_active(raw: object, *, now: datetime | None = None) -> bool:
+    """True iff ``raw`` names a deadline that has not passed yet.
+
+    Clock is injectable so this stays testable without touching the process
+    timezone. Fail-open on anything unreadable: this hook is optional
+    observability and must never park a worker (a bare string compare used to
+    park it on ANY non-numeric junk, since ``"2026…" < "morgen frueh"``).
+    """
+    from datetime import UTC, datetime
+
+    deadline = _parse_cooldown_deadline(raw)
+    if deadline is None:
+        return False
+    return (now or datetime.now(UTC)) < deadline
 
 
 _ORPHAN_SQL = """
@@ -224,6 +315,7 @@ def select_retry_candidates(
     params["max_retries"] = MAX_EXTRACTION_RETRIES
     params["limit"] = limit
     params["wm_id"] = wm_id
+    params["provider_deferred"] = PROVIDER_DEFERRED_ERROR_TYPE
     rows = conn.execute(
         f"""
         WITH latest AS (
@@ -246,6 +338,8 @@ def select_retry_candidates(
               WHERE f.event_hash = l.event_hash
                 AND f.produced_by LIKE 'extractor:%'
                 AND json_extract(f.extraction, '$.status') = 'failed'
+                AND COALESCE(json_extract(f.extraction, '$.error_type'), '')
+                    != :provider_deferred
           ) < :max_retries
         ORDER BY l.id ASC
         LIMIT :limit

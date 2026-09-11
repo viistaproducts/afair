@@ -22,7 +22,7 @@ import pytest
 from ulid import ULID
 
 from afair.agents import schema_evolver as se
-from afair.agents.llm import LLMResult
+from afair.agents.llm import LLMRateLimit, LLMResult
 from afair.agents.schema_evolver import (
     MAX_LLM_CALLS_PER_CYCLE,
     MAX_PROPOSALS_PER_CYCLE,
@@ -510,6 +510,106 @@ def test_run_llm_add_proposal_lands(
     # and the observed raw kinds are rendered as the naming signal.
     assert "<event_content>" in calls[0]["user"]
     assert "whitepaper" in calls[0]["user"]
+
+
+def test_provider_preflight_defers_schema_evolver_without_budget_or_error(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_entities(db, "other", 12)
+    _seed_entities(db, "person", 8)
+    _forbid_llm(monkeypatch)
+    monkeypatch.setattr(se, "provider_in_cooldown", lambda: True)
+
+    stats = SchemaEvolver().run(db, settings)
+
+    assert stats["provider_deferred"] is True
+    assert stats["llm_calls"] == 0
+    assert stats["llm_errors"] == 0
+    assert stats["proposals"] == 0
+    assert _queue_rows(db) == []
+
+
+def test_mid_cycle_denial_stops_remaining_schema_evolver_candidates(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_raw_kind(db, "alpha kind", n_entities=10, span_days=20, prefix="a-")
+    _seed_raw_kind(db, "beta kind", n_entities=10, span_days=20, prefix="b-")
+    gate_results = iter((False, True))
+    gate_calls = 0
+    llm_calls: list[dict[str, Any]] = []
+
+    def changing_gate() -> bool:
+        nonlocal gate_calls
+        gate_calls += 1
+        return next(gate_results)
+
+    def fake_call_tool(**kwargs: Any) -> LLMResult:
+        llm_calls.append(kwargs)
+        user = str(kwargs["user"])
+        slug = "alpha_kind" if "alpha kind" in user else "beta_kind"
+        payload = {
+            "slug": slug,
+            "label": slug.replace("_", " ").title(),
+            "description": "A grounded promoted kind.",
+            "rationale": "Sustained raw-kind evidence.",
+            "reassign_entity_ids": [],
+            "confidence": 0.8,
+        }
+        return LLMResult(data=payload, model="test/mock", raw=json.dumps(payload))
+
+    monkeypatch.setattr(se, "provider_in_cooldown", changing_gate)
+    monkeypatch.setattr(se, "call_tool", fake_call_tool)
+
+    stats = SchemaEvolver().run(db, settings)
+
+    assert gate_calls == 2
+    assert len(llm_calls) == 1
+    assert stats["llm_calls"] == 1
+    assert stats["llm_errors"] == 0
+    assert stats["provider_deferred"] is True
+    assert stats["proposals"] == 1
+    assert len(_queue_rows(db)) == 1
+
+
+def test_rate_limit_race_stops_schema_evolver_without_spending_budget(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index, raw in enumerate(("alpha kind", "beta kind", "gamma kind")):
+        _seed_raw_kind(db, raw, n_entities=10, span_days=20, prefix=f"{index}-")
+    attempts = 0
+
+    def racing_call(**kwargs: Any) -> LLMResult:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise LLMRateLimit("resource-pressure: host gate turned red")
+        user = str(kwargs["user"])
+        slug = next(
+            candidate
+            for candidate in ("alpha_kind", "beta_kind", "gamma_kind")
+            if candidate.replace("_", " ") in user
+        )
+        payload = {
+            "slug": slug,
+            "label": slug.replace("_", " ").title(),
+            "description": "A grounded promoted kind.",
+            "rationale": "Sustained raw-kind evidence.",
+            "reassign_entity_ids": [],
+            "confidence": 0.8,
+        }
+        return LLMResult(data=payload, model="test/mock", raw=json.dumps(payload))
+
+    monkeypatch.setattr(se, "provider_in_cooldown", lambda: False)
+    monkeypatch.setattr(se, "call_tool", racing_call)
+
+    stats = SchemaEvolver().run(db, settings)
+
+    assert attempts == 2
+    assert stats["provider_deferred"] is True
+    assert stats["llm_calls"] == 1
+    assert stats["llm_errors"] == 0
+    assert stats["proposals"] == 1
+    assert len(_queue_rows(db)) == 1
 
 
 @pytest.mark.parametrize(

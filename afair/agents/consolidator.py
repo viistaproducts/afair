@@ -50,7 +50,8 @@ from pydantic import BaseModel
 from ..substrate import pipeline_events as pe
 from ..substrate import write_event
 from .cold_path import ColdPathWorker
-from .llm import LLMError, call_tool
+from .extraction_retry import provider_in_cooldown
+from .llm import LLMError, LLMRateLimit, call_tool
 from .untrusted import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 
 if TYPE_CHECKING:
@@ -168,6 +169,7 @@ class Consolidator(ColdPathWorker):
             "days_skipped_few_events": 0,
             "days_skipped_already_done": 0,
             "llm_errors": 0,
+            "provider_deferred": False,
         }
         model = settings.consolidator_model
         api_key = _api_key_for_model(model, settings)
@@ -183,10 +185,35 @@ class Consolidator(ColdPathWorker):
             if len(events) < MIN_EVENTS_FOR_CONSOLIDATION:
                 stats["days_skipped_few_events"] += 1
                 continue
+            # Resource/provider admission is operational backpressure, not a
+            # failure of this day's events. Re-check immediately before every
+            # model call so a gate that turns red mid-cycle stops the remaining
+            # lookback days without spending an LLM/error budget.
+            if provider_in_cooldown():
+                stats["provider_deferred"] = True
+                log.info(
+                    "consolidator.provider_deferred",
+                    day=str(target),
+                    model=model,
+                )
+                break
             try:
                 summary = _summarize_day(
                     target_day=target, events=events, model=model, api_key=api_key
                 )
+            except LLMRateLimit as e:
+                # Admission can turn red between the preflight and provider
+                # execution. A provider-wide 429 has the same cycle semantics:
+                # later days cannot succeed immediately, and the day's events
+                # did not cause a model failure.
+                stats["provider_deferred"] = True
+                log.info(
+                    "consolidator.provider_deferred",
+                    day=str(target),
+                    model=model,
+                    error=str(e),
+                )
+                break
             except LLMError as e:
                 log.warning("consolidator.llm_error", day=str(target), error=str(e))
                 stats["llm_errors"] += 1
@@ -209,7 +236,8 @@ class Consolidator(ColdPathWorker):
                 f"checked={stats['days_checked']} "
                 f"consolidated={stats['days_consolidated']} "
                 f"already_done={stats['days_skipped_already_done']} "
-                f"too_few_events={stats['days_skipped_few_events']}"
+                f"too_few_events={stats['days_skipped_few_events']} "
+                f"provider_deferred={stats['provider_deferred']}"
             ),
         )
         return stats

@@ -31,7 +31,8 @@ from ..substrate.edge_validity import sync_event_edge_validity
 from ..substrate.events import read_event_by_hash
 from ..substrate.temporal import TEMPORAL_CLASSES, write_event_temporal
 from .cold_path import ColdPathWorker
-from .llm import LLMError, call_tool
+from .extraction_retry import provider_in_cooldown
+from .llm import LLMError, LLMRateLimit, call_tool
 from .untrusted import wrap_untrusted
 
 if TYPE_CHECKING:
@@ -156,6 +157,8 @@ class TemporalWorker(ColdPathWorker):
             "edge_validity_spans": 0,
             "llm_calls": 0,
             "llm_errors": 0,
+            "resource_deferred": 0,
+            "rate_limit_deferred": 0,
             "by_class": {},
         }
         model = settings.temporal_model
@@ -166,11 +169,57 @@ class TemporalWorker(ColdPathWorker):
         # Watermark (P2a): frontier captured BEFORE selection; cursor keys on
         # interpretation id (skip-safe against late-arriving interps).
         frontier = watermarks.frontier_interpretations(conn)
-        wm_id = watermarks.read_watermark_id(conn, watermarks.WORKER_TEMPORAL)
-        candidates = _find_events_needing_temporal(conn, MAX_EVENTS_PER_CYCLE, wm_id=wm_id)
+        wm = watermarks.read_watermark(conn, watermarks.WORKER_TEMPORAL)
+        wm_id = wm[1] if wm is not None else None
+        reconcile_wm = watermarks.read_watermark(conn, watermarks.WORKER_TEMPORAL_RECONCILE)
+        reconcile_id = reconcile_wm[1] if reconcile_wm is not None else None
+
+        # P2a repair: older releases deduplicated in Python *after* the SQL
+        # LIMIT.  Repeated extractor attempts could therefore make a short
+        # raw batch look fully drained and advance the watermark over distinct
+        # hashes that still lacked temporal rows.  Audit an un-certified legacy
+        # range once, persist the certificate in the existing operational
+        # watermark table, and keep the steady-state path bounded to id > wm.
+        unvalidated_legacy_range = wm_id is not None and (
+            reconcile_id is None or reconcile_id < wm_id
+        )
+        reconcile_mode = unvalidated_legacy_range and _has_missing_temporal(
+            conn, after_id=reconcile_id, through_id=wm_id
+        )
+        if reconcile_mode:
+            candidates = _find_events_needing_temporal(
+                conn,
+                MAX_EVENTS_PER_CYCLE,
+                wm_id=reconcile_id,
+                through_id=wm_id,
+            )
+        else:
+            if unvalidated_legacy_range and wm is not None:
+                watermarks.write_watermark(
+                    conn,
+                    watermarks.WORKER_TEMPORAL_RECONCILE,
+                    through_created_at=wm[0],
+                    through_id=wm[1],
+                )
+            candidates = _find_events_needing_temporal(conn, MAX_EVENTS_PER_CYCLE, wm_id=wm_id)
+        stats["watermark_reconcile"] = int(reconcile_mode)
         budget_exhausted = False
 
-        for event, extraction in candidates:
+        # The host bridge exposes both provider cooldown and the fail-closed
+        # resource-admission decision through the same health endpoint.  A
+        # denial says nothing about any individual event, so do not fan the
+        # same guaranteed failure out across the whole candidate batch.  The
+        # scheduler will naturally probe again on the next due cycle.
+        candidates_to_process = candidates
+        if candidates and provider_in_cooldown():
+            stats["resource_deferred"] = len(candidates)
+            candidates_to_process = []
+            log.info(
+                "temporal.provider_unavailable_skip",
+                candidates=len(candidates),
+            )
+
+        for index, (event, extraction) in enumerate(candidates_to_process):
             if budget <= 0:
                 budget_exhausted = True
                 break
@@ -186,6 +235,14 @@ class TemporalWorker(ColdPathWorker):
                     event_hash=event.content_hash,
                     error=str(exc),
                 )
+                # Resource admission is deliberately surfaced by the local
+                # bridge as a provider-neutral 429.  A real provider-wide rate
+                # limit has the same cycle semantics: later candidates cannot
+                # succeed seconds later, so stop after the first failure and
+                # retry naturally on the next scheduled cycle.
+                if isinstance(exc, LLMRateLimit):
+                    stats["rate_limit_deferred"] = len(candidates_to_process) - index
+                    break
                 continue
             stats["llm_calls"] += 1
             budget -= 1
@@ -218,18 +275,51 @@ class TemporalWorker(ColdPathWorker):
 
         # Drain-advance (P2a): only when the cycle fully drained (no budget
         # break, fewer than the cap selected) AND classified every candidate
-        # (no LLM errors left a candidate without a temporal row). Then every
-        # interpretation with id <= frontier is a non-candidate → skip-safe.
-        if (
-            frontier is not None
-            and not budget_exhausted
+        # (no LLM errors left a candidate without a temporal row).
+        cycle_fully_drained = (
+            not budget_exhausted
+            and stats["resource_deferred"] == 0
             and len(candidates) < MAX_EVENTS_PER_CYCLE
             and stats["llm_errors"] == 0
             and stats["events_classified"] == len(candidates)
+        )
+
+        # A legacy reconciliation never advances the main cursor.  Once its
+        # bounded batch leaves the audited range terminal, certify that range;
+        # the next ordinary cycle resumes strictly above the main watermark.
+        if (
+            reconcile_mode
+            and cycle_fully_drained
+            and wm is not None
+            and not _has_missing_temporal(conn, after_id=reconcile_id, through_id=wm_id)
+        ):
+            watermarks.write_watermark(
+                conn,
+                watermarks.WORKER_TEMPORAL_RECONCILE,
+                through_created_at=wm[0],
+                through_id=wm[1],
+            )
+
+        # Normal advance gets an explicit terminal-inventory check.  SQL-level
+        # dedupe makes the batch-size signal truthful; the range probe is the
+        # final never-skip guard.  The reconcile certificate advances only
+        # after the main cursor, so a crash between writes causes a safe
+        # re-audit rather than a skipped range.
+        if (
+            not reconcile_mode
+            and frontier is not None
+            and cycle_fully_drained
+            and not _has_missing_temporal(conn, after_id=wm_id, through_id=frontier[1])
         ):
             watermarks.write_watermark(
                 conn,
                 watermarks.WORKER_TEMPORAL,
+                through_created_at=frontier[0],
+                through_id=frontier[1],
+            )
+            watermarks.write_watermark(
+                conn,
+                watermarks.WORKER_TEMPORAL_RECONCILE,
                 through_created_at=frontier[0],
                 through_id=frontier[1],
             )
@@ -241,7 +331,10 @@ class TemporalWorker(ColdPathWorker):
             producer=TEMPORAL_VERSION,
             detail=(
                 f"classified={stats['events_classified']} "
-                f"llm_calls={stats['llm_calls']} llm_errors={stats['llm_errors']}"
+                f"llm_calls={stats['llm_calls']} llm_errors={stats['llm_errors']} "
+                f"resource_deferred={stats['resource_deferred']} "
+                f"rate_limit_deferred={stats['rate_limit_deferred']} "
+                f"watermark_reconcile={stats['watermark_reconcile']}"
             ),
         )
         return stats
@@ -274,7 +367,11 @@ def backlog_count(conn: sqlite3.Connection) -> int:
 
 
 def _find_events_needing_temporal(
-    conn: sqlite3.Connection, max_events: int, *, wm_id: str | None = None
+    conn: sqlite3.Connection,
+    max_events: int,
+    *,
+    wm_id: str | None = None,
+    through_id: str | None = None,
 ) -> list[tuple[Event, dict[str, Any]]]:
     """Extractor-processed events with no temporal row at the current version.
 
@@ -284,38 +381,53 @@ def _find_events_needing_temporal(
     re-derive. Oldest first (by interpretation id) so the layer catches up in
     insertion order and the P2a watermark can advance monotonically.
 
-    ``wm_id`` (P2a): when set, only interpretations whose id is above the
-    worker's watermark are scanned. The watermark keys on the *interpretation*
-    id, not the event's created_at — a late-arriving extractor interpretation
-    for an old event still gets a fresh id above the cursor, so it is never
-    skipped (a created_at cursor could skip it). The NOT EXISTS stays as the
-    correctness backstop.
+    ``wm_id`` (P2a) is the exclusive lower bound. ``through_id`` is an
+    inclusive upper bound used only while reconciling a legacy watermark.
+    The watermark keys on the *interpretation* id, not the event's created_at
+    — a late-arriving extractor interpretation for an old event still gets a
+    fresh id above the cursor, so it is never skipped.
+
+    Deduplication happens in SQL *before* ``LIMIT``.  Applying the limit to raw
+    interpretations and deduplicating in Python made repeated extractor
+    attempts consume multiple bounded slots; ``len(candidates)`` could then
+    falsely signal a drained inventory and violate the watermark contract.
     """
     rows = conn.execute(
         """
-        SELECT i.event_id, i.event_hash, i.extraction
-        FROM interpretations i
-        JOIN events e ON e.id = i.event_id
-        WHERE i.produced_by LIKE 'extractor:%'
-          AND (:wm_id IS NULL OR i.id > :wm_id)
-          AND NOT EXISTS (
-              SELECT 1 FROM event_temporal t
-              WHERE t.event_hash = i.event_hash
-                AND t.computed_by = :version
-          )
-        ORDER BY i.id ASC
+        WITH missing AS (
+            SELECT i.id, i.event_id, i.event_hash, i.extraction,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY i.event_hash
+                       ORDER BY i.id ASC
+                   ) AS rn
+            FROM interpretations i
+            WHERE i.produced_by LIKE 'extractor:%'
+              AND i.id > COALESCE(:wm_id, '')
+              AND i.id <= COALESCE(:through_id, :max_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM event_temporal t
+                  WHERE t.event_hash = i.event_hash
+                    AND t.computed_by = :version
+              )
+        )
+        SELECT m.event_id, m.event_hash, m.extraction
+        FROM missing m
+        WHERE m.rn = 1
+        ORDER BY m.id ASC
         LIMIT :limit
         """,
-        {"version": TEMPORAL_VERSION, "limit": max_events, "wm_id": wm_id},
+        {
+            "version": TEMPORAL_VERSION,
+            "limit": max_events,
+            "wm_id": wm_id,
+            "through_id": through_id,
+            "max_id": "Z" * 26,
+        },
     ).fetchall()
 
     out: list[tuple[Event, dict[str, Any]]] = []
-    seen: set[str] = set()
     for row in rows:
         event_hash = row["event_hash"]
-        if event_hash in seen:
-            continue
-        seen.add(event_hash)
         event = read_event_by_hash(conn, event_hash)
         if event is None:
             continue
@@ -327,6 +439,43 @@ def _find_events_needing_temporal(
             extraction = {}
         out.append((event, extraction))
     return out
+
+
+def _has_missing_temporal(
+    conn: sqlite3.Connection,
+    *,
+    after_id: str | None,
+    through_id: str | None,
+) -> bool:
+    """Whether a bounded interpretation-id range contains a temporal gap.
+
+    This is an ``EXISTS``-style integrity probe: it selects no payload and
+    stops at the first missing hash.  The versioned reconcile watermark means
+    old history is audited once; steady-state probes cover only the new range
+    between the certified cursor and the lagged frontier.
+    """
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM interpretations i
+        WHERE i.produced_by LIKE 'extractor:%'
+          AND i.id > COALESCE(:after_id, '')
+          AND i.id <= COALESCE(:through_id, :max_id)
+          AND NOT EXISTS (
+              SELECT 1 FROM event_temporal t
+              WHERE t.event_hash = i.event_hash
+                AND t.computed_by = :version
+          )
+        LIMIT 1
+        """,
+        {
+            "version": TEMPORAL_VERSION,
+            "after_id": after_id,
+            "through_id": through_id,
+            "max_id": "Z" * 26,
+        },
+    ).fetchone()
+    return row is not None
 
 
 def _infer_temporal(

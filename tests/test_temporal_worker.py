@@ -8,15 +8,16 @@ already-classified event is not re-sent to the LLM) and the eligibility query
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import afair.agents.temporal as tw
 from afair.agents.interpretation import write_interpretation
-from afair.agents.llm import LLMResult
+from afair.agents.llm import LLMRateLimit, LLMResult
 from afair.settings import Settings
-from afair.substrate import open_db, read_event_temporal, write_event
+from afair.substrate import open_db, read_event_by_hash, read_event_temporal, write_event
 
 if TYPE_CHECKING:
     import sqlite3
@@ -77,6 +78,36 @@ def _boom(**_kwargs: Any) -> LLMResult:
     raise AssertionError("the LLM should not have been called")
 
 
+def _add_duplicate_extractions(db: sqlite3.Connection, event_hash: str, *, count: int) -> None:
+    """Append deterministic low-id extractor rows for one hash.
+
+    Their ids sort before the ordinary ULIDs seeded by ``_seed``.  That makes
+    a raw SQL LIMIT fill with one repeated hash and reproduces the historical
+    limit-before-dedupe failure deterministically.
+    """
+    event = read_event_by_hash(db, event_hash)
+    assert event is not None
+    with db:
+        for number in range(count):
+            db.execute(
+                """
+                INSERT INTO interpretations (
+                    id, event_id, event_hash, version, produced_at,
+                    produced_by, extraction
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"000000000000000000000000{number:02d}",
+                    event.id,
+                    event.content_hash,
+                    100 + number,
+                    f"2026-01-01T00:00:{number:02d}+00:00",
+                    "extractor:duplicate-fixture",
+                    '{"summary":"duplicate"}',
+                ),
+            )
+
+
 def test_worker_classifies_and_writes(
     db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -127,6 +158,105 @@ def test_llm_error_blocks_watermark_advance(
     assert stats["llm_errors"] == 1
     assert stats["events_classified"] == 0
     assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is None
+
+
+def test_resource_denial_defers_cycle_then_resumes_automatically(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A red bridge preflight consumes no candidate and needs no manual wake."""
+    from afair.substrate import watermarks
+
+    monkeypatch.setattr(watermarks, "FRONTIER_LAG_SECONDS", -3600)
+    hashes = [_seed(db, "dated thing one"), _seed(db, "dated thing two")]
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: True)
+    monkeypatch.setattr(tw, "call_tool", _boom)
+
+    deferred = tw.TemporalWorker().run(db, settings)
+    assert deferred["resource_deferred"] == 2
+    assert deferred["rate_limit_deferred"] == 0
+    assert deferred["llm_calls"] == 0
+    assert deferred["llm_errors"] == 0
+    assert all(read_event_temporal(db, event_hash) is None for event_hash in hashes)
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is None
+
+    # The next ordinary cycle sees a green preflight and drains the same rows;
+    # no control-file flip, restart or mutable retry counter is involved.
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    monkeypatch.setattr(
+        tw,
+        "call_tool",
+        _llm({"temporal_class": "evergreen", "confidence": 0.8}),
+    )
+    resumed = tw.TemporalWorker().run(db, settings)
+    assert resumed["events_classified"] == 2
+    assert resumed["resource_deferred"] == 0
+    assert all(read_event_temporal(db, event_hash) is not None for event_hash in hashes)
+
+
+def test_rate_limit_stops_cycle_after_exactly_one_attempt(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider-global 429 must not be repeated for every candidate."""
+    from afair.substrate import watermarks
+
+    monkeypatch.setattr(watermarks, "FRONTIER_LAG_SECONDS", -3600)
+    hashes = [_seed(db, f"rate-limited item {number}") for number in range(3)]
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    attempts = 0
+
+    def _limited(**_kwargs: Any) -> LLMResult:
+        nonlocal attempts
+        attempts += 1
+        raise LLMRateLimit("resource-pressure: host gate red")
+
+    monkeypatch.setattr(tw, "call_tool", _limited)
+    stats = tw.TemporalWorker().run(db, settings)
+    assert attempts == 1
+    assert stats["llm_errors"] == 1
+    assert stats["rate_limit_deferred"] == 3
+    assert stats["events_classified"] == 0
+    assert all(read_event_temporal(db, event_hash) is None for event_hash in hashes)
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is None
+
+
+def test_partial_success_then_rate_limit_preserves_rows_and_resumes(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completed rows stay append-only; only the unprocessed tail is retried."""
+    hashes = [_seed(db, f"partial item {number}") for number in range(3)]
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    attempts = 0
+
+    def _partial(**kwargs: Any) -> LLMResult:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise LLMRateLimit("provider-wide throttle")
+        return LLMResult(
+            data={"temporal_class": "evergreen", "confidence": 0.75},
+            model=kwargs.get("model", "test"),
+            raw="",
+        )
+
+    monkeypatch.setattr(tw, "call_tool", _partial)
+    partial = tw.TemporalWorker().run(db, settings)
+    assert attempts == 2
+    assert partial["events_classified"] == 1
+    assert partial["llm_errors"] == 1
+    assert partial["rate_limit_deferred"] == 2
+    assert read_event_temporal(db, hashes[0]) is not None
+    assert read_event_temporal(db, hashes[1]) is None
+    assert read_event_temporal(db, hashes[2]) is None
+
+    monkeypatch.setattr(
+        tw,
+        "call_tool",
+        _llm({"temporal_class": "evergreen", "confidence": 0.8}),
+    )
+    resumed = tw.TemporalWorker().run(db, settings)
+    assert resumed["events_classified"] == 2
+    assert resumed["llm_errors"] == 0
+    assert all(read_event_temporal(db, event_hash) is not None for event_hash in hashes)
 
 
 def test_worker_is_idempotent(
@@ -190,3 +320,102 @@ def test_event_without_extraction_is_skipped(
     stats = tw.TemporalWorker().run(db, settings)
     assert stats["events_classified"] == 0
     assert stats["llm_calls"] == 0
+
+
+def test_sql_dedupes_hashes_before_limit_and_prevents_false_drain(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated interpretations cannot consume bounded candidate slots.
+
+    This is the production 248-raw/95-unique shape at fixture scale.  Before
+    the fix, LIMIT 2 selected two rows for the first hash, Python dedupe
+    returned one candidate, and the short length falsely permitted a watermark
+    advance over the other two hashes.
+    """
+    from afair.substrate import watermarks
+
+    monkeypatch.setattr(watermarks, "FRONTIER_LAG_SECONDS", -3600)
+    monkeypatch.setattr(tw, "MAX_EVENTS_PER_CYCLE", 2)
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    hashes = [_seed(db, f"dedupe item {number}") for number in range(3)]
+    _add_duplicate_extractions(db, hashes[0], count=4)
+
+    candidates = tw._find_events_needing_temporal(db, 2)
+    assert len(candidates) == 2
+    assert len({event.content_hash for event, _ in candidates}) == 2
+
+    monkeypatch.setattr(
+        tw,
+        "call_tool",
+        _llm({"temporal_class": "evergreen", "confidence": 0.8}),
+    )
+    first = tw.TemporalWorker().run(db, settings)
+    assert first["events_classified"] == 2
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is None
+
+    second = tw.TemporalWorker().run(db, settings)
+    assert second["events_classified"] == 1
+    assert all(read_event_temporal(db, event_hash) is not None for event_hash in hashes)
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is not None
+
+
+def test_legacy_under_watermark_gap_reconciles_before_newer_work(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-fix cursor cannot permanently hide an older missing hash."""
+    from afair.substrate import watermarks
+
+    monkeypatch.setattr(watermarks, "FRONTIER_LAG_SECONDS", -3600)
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    old_hash = _seed(db, "stranded below legacy cursor")
+    old_frontier = watermarks.frontier_interpretations(db)
+    assert old_frontier is not None
+    watermarks.write_watermark(
+        db,
+        watermarks.WORKER_TEMPORAL,
+        through_created_at=old_frontier[0],
+        through_id=old_frontier[1],
+    )
+
+    # Guarantee the next interpretation ULID is above the captured cursor.
+    time.sleep(0.003)
+    new_hash = _seed(db, "ordinary work above legacy cursor")
+    new_frontier = watermarks.frontier_interpretations(db)
+    assert new_frontier is not None and new_frontier[1] > old_frontier[1]
+    monkeypatch.setattr(
+        tw,
+        "call_tool",
+        _llm({"temporal_class": "evergreen", "confidence": 0.8}),
+    )
+
+    repaired = tw.TemporalWorker().run(db, settings)
+    assert repaired["watermark_reconcile"] == 1
+    assert repaired["events_classified"] == 1
+    assert read_event_temporal(db, old_hash) is not None
+    assert read_event_temporal(db, new_hash) is None
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) == old_frontier[1]
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL_RECONCILE) == old_frontier[1]
+
+    resumed = tw.TemporalWorker().run(db, settings)
+    assert resumed["watermark_reconcile"] == 0
+    assert resumed["events_classified"] == 1
+    assert read_event_temporal(db, new_hash) is not None
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) == new_frontier[1]
+
+
+def test_terminal_gap_probe_blocks_advance_if_selection_misses_inventory(
+    db: sqlite3.Connection, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The final range probe protects never-skip independently of selection."""
+    from afair.substrate import watermarks
+
+    monkeypatch.setattr(watermarks, "FRONTIER_LAG_SECONDS", -3600)
+    event_hash = _seed(db, "must remain visible to the terminal guard")
+    monkeypatch.setattr(tw, "provider_in_cooldown", lambda: False)
+    monkeypatch.setattr(tw, "_find_events_needing_temporal", lambda *_a, **_k: [])
+    monkeypatch.setattr(tw, "call_tool", _boom)
+
+    stats = tw.TemporalWorker().run(db, settings)
+    assert stats["events_classified"] == 0
+    assert read_event_temporal(db, event_hash) is None
+    assert watermarks.read_watermark_id(db, watermarks.WORKER_TEMPORAL) is None
