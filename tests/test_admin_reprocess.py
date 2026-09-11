@@ -89,9 +89,7 @@ def test_failed_only_skips_events_without_prior_interpretation(
         payload={"content_type": "text", "text": "never interpreted"},
     )
 
-    stats = admin.reprocess_failed_extractions(
-        dry_run=True, max_events=10, include_missing=False
-    )
+    stats = admin.reprocess_failed_extractions(dry_run=True, max_events=10, include_missing=False)
 
     assert stats["events_with_no_prior_interp"] == 1
     assert stats["events_attempted"] == 1

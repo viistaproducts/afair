@@ -973,9 +973,7 @@ def test_fulfilled_direct_overlap_never_enters_any_rrf_arm(
         temporal_class="commitment",
         closure_state="open",
     )
-    direct_result = handlers.remember(
-        content=TextContent(type="text", text="rrf ordinary direct")
-    )
+    direct_result = handlers.remember(content=TextContent(type="text", text="rrf ordinary direct"))
     direct = handlers.read_event_by_id(ctx.db, direct_result.event_id)
     assert direct is not None
     ctx.semantic_recall_enabled = True
@@ -1032,9 +1030,7 @@ def test_all_fulfilled_overlaps_are_removed_before_and_after_deep_graph(
     )
     monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: [*fulfilled, active])
     monkeypatch.setattr(handlers, "search_fts", lambda *_a, **_k: [*fulfilled, active])
-    monkeypatch.setattr(
-        handlers, "_events_via_entity_match", lambda *_a, **_k: list(fulfilled)
-    )
+    monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: list(fulfilled))
     graph_seed_ids: list[str] = []
     mmr_input_ids: list[str] = []
 
@@ -1074,9 +1070,7 @@ def test_historical_filter_overfetch_preserves_cursor_and_active_windows(
     ]
     active = []
     for index in range(10):
-        result = handlers.remember(
-            content=TextContent(type="text", text=f"backend active {index}")
-        )
+        result = handlers.remember(content=TextContent(type="text", text=f"backend active {index}"))
         event = handlers.read_event_by_id(ctx.db, result.event_id)
         assert event is not None
         active.append(event)
@@ -1212,9 +1206,7 @@ def test_far_recurring_chain_prefix_is_stable_across_cursor_pages(
             computed_by="recurring-cursor-regression-v1",
         )
 
-    monkeypatch.setattr(
-        handlers, "search_fts", lambda *_args, limit, **_kwargs: direct[:limit]
-    )
+    monkeypatch.setattr(handlers, "search_fts", lambda *_args, limit, **_kwargs: direct[:limit])
     monkeypatch.setattr(handlers, "_events_via_entity_match", lambda *_a, **_k: [])
     monkeypatch.setattr(handlers, "events_via_chain", lambda *_a, **_k: chain)
 

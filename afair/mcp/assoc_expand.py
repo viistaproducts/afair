@@ -232,8 +232,7 @@ def _soft_neighbors(
         try:
             for n in names:
                 for (other,) in con.execute(
-                    "SELECT other FROM assoc_weights WHERE name = ? "
-                    "ORDER BY weight DESC LIMIT ?",
+                    "SELECT other FROM assoc_weights WHERE name = ? ORDER BY weight DESC LIMIT ?",
                     (n, limit),
                 ):
                     out.add(other)
@@ -245,9 +244,7 @@ def _soft_neighbors(
     return out
 
 
-def _tier1_edge_rows(
-    db: sqlite3.Connection, names: list[str]
-) -> list[sqlite3.Row]:
+def _tier1_edge_rows(db: sqlite3.Connection, names: list[str]) -> list[sqlite3.Row]:
     """Return a deterministic, bounded set of incident evidence edges."""
     by_id: dict[str, sqlite3.Row] = {}
     for name in names:
@@ -326,9 +323,7 @@ def events_via_chain(
         moment = _lens_moment(as_of)
         nbrs: dict[str, set[str]] = {}
         for n in names:
-            hard = _hard_neighbors(
-                db, [n], BRIDGE_NEIGHBORS_PER_ENTITY, as_of=as_of
-            )
+            hard = _hard_neighbors(db, [n], BRIDGE_NEIGHBORS_PER_ENTITY, as_of=as_of)
             # The sidecar has no historical versions. Present-day
             # co-occurrence must not leak into an explicit as-of lens.
             soft = (
@@ -386,7 +381,8 @@ def events_via_chain(
         # the downstream page-1 hoist takes the arm's head, and a chain
         # answer needs one event per leg, not three echoes of leg one.
         ordered_pairs = [
-            d for _k, d in sorted(
+            d
+            for _k, d in sorted(
                 pairs.items(),
                 key=lambda kv: (-kv[1]["score"], pair_freq[kv[0]], kv[0]),
             )

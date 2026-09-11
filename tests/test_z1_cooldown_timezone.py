@@ -30,7 +30,7 @@ import contextlib
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,7 +47,7 @@ class _HealthResponse:
     def __init__(self, payload: dict[str, Any]) -> None:
         self._payload = payload
 
-    def __enter__(self) -> "_HealthResponse":
+    def __enter__(self) -> _HealthResponse:
         return self
 
     def __exit__(self, *_args: object) -> None:
@@ -158,7 +158,9 @@ def test_alter_wert_bleibt_fuer_leser_in_derselben_zone_richtig(
 # ── 2. Neues Format mit ausdruecklichem Offset ───────────────────────────
 
 
-@pytest.mark.parametrize("leser_zone", ["UTC", "Europe/Vienna", "Pacific/Kiritimati", "Pacific/Midway"])
+@pytest.mark.parametrize(
+    "leser_zone", ["UTC", "Europe/Vienna", "Pacific/Kiritimati", "Pacific/Midway"]
+)
 def test_offsetbehafteter_cooldown_wird_aus_jeder_zone_gleich_gelesen(
     monkeypatch: pytest.MonkeyPatch, leser_zone: str
 ) -> None:
@@ -280,7 +282,7 @@ def test_helfer_loest_sommerzeitende_deterministisch_auf(
     frist = _parse_cooldown_deadline("2026-10-25T02:30:00")
     assert frist is not None
     assert frist.utcoffset() == timedelta(hours=2)
-    assert frist.astimezone(timezone.utc).hour == 0
+    assert frist.astimezone(UTC).hour == 0
 
 
 # ── 4. Fail-open: der Haken darf den Worker nie parken ───────────────────

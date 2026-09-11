@@ -440,14 +440,8 @@ def test_unallowlisted_baseline_is_never_executed(tmp_path: Path) -> None:
     "process_start",
     [
         "import os\nos.system('touch {marker}')\n",
-        (
-            "import subprocess\n"
-            "subprocess.Popen(['/usr/bin/touch', {marker!r}]).wait()\n"
-        ),
-        (
-            "import os\n"
-            "os.posix_spawn('/usr/bin/touch', ['touch', {marker!r}], os.environ)\n"
-        ),
+        ("import subprocess\nsubprocess.Popen(['/usr/bin/touch', {marker!r}]).wait()\n"),
+        ("import os\nos.posix_spawn('/usr/bin/touch', ['touch', {marker!r}], os.environ)\n"),
     ],
 )
 def test_allowlisted_baseline_process_side_effect_is_blocked_before_import(

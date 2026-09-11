@@ -156,8 +156,7 @@ def test_true_als_quelle_bindet_keine_echte_quelle_an_eine_erfundene_aussage(
         f"formulierte Behauptung gebunden: {verletzungen}"
     )
     assert not [n for n in payload["conflict_notes"] if erste in n["citations"]], (
-        "sources: [true] hat den content_hash von Quelle 1 an eine "
-        "conflict_note gebunden"
+        "sources: [true] hat den content_hash von Quelle 1 an eine conflict_note gebunden"
     )
     # Ohne gueltige Quelle faellt der key_point durch die Zitierpflicht raus.
     assert payload["key_points"] == []
@@ -237,9 +236,7 @@ def test_gemischt_true_und_gueltige_nummer(conn) -> None:
         [{"point": "Behauptung.", "mode": "fact", "sources": [True, 2]}], events
     )
     assert [p["citations"] for p in punkte] == [erwartet]
-    notizen = ls._resolve_conflict_notes(
-        [{"note": "Behauptung.", "sources": [True, 2]}], events
-    )
+    notizen = ls._resolve_conflict_notes([{"note": "Behauptung.", "sources": [True, 2]}], events)
     assert [n["citations"] for n in notizen] == [erwartet]
 
 
@@ -249,19 +246,18 @@ def test_doppelte_nummern_werden_entdoppelt(conn) -> None:
         [{"point": "Behauptung.", "mode": "fact", "sources": [2, 2, 2]}], events
     )
     assert [p["citations"] for p in punkte] == [[events[1].content_hash]]
-    notizen = ls._resolve_conflict_notes(
-        [{"note": "Behauptung.", "sources": [2, 2, 2]}], events
-    )
+    notizen = ls._resolve_conflict_notes([{"note": "Behauptung.", "sources": [2, 2, 2]}], events)
     assert [n["citations"] for n in notizen] == [[events[1].content_hash]]
 
 
 def test_sehr_grosse_quellenliste(conn) -> None:
     """Eine lange Liste aus ``true`` und Ausreissern bindet nichts."""
     events = _drei(conn)
-    sources = ([True, False, 0, -1, 99, "1", 1.0, None] * 500)
-    assert ls._resolve_key_points(
-        [{"point": ERFUNDEN, "mode": "fact", "sources": sources}], events
-    ) == []
+    sources = [True, False, 0, -1, 99, "1", 1.0, None] * 500
+    assert (
+        ls._resolve_key_points([{"point": ERFUNDEN, "mode": "fact", "sources": sources}], events)
+        == []
+    )
     assert ls._resolve_conflict_notes([{"note": ERFUNDEN, "sources": sources}], events) == []
 
 

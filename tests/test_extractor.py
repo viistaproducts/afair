@@ -100,9 +100,7 @@ def ctx(tmp_path: Path) -> Iterator[ServerContext]:
 @pytest.fixture(autouse=True)
 def _provider_gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unit tests never consult a live provider-health endpoint."""
-    monkeypatch.setattr(
-        "afair.agents.extraction_retry.provider_in_cooldown", lambda: False
-    )
+    monkeypatch.setattr("afair.agents.extraction_retry.provider_in_cooldown", lambda: False)
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -222,9 +220,7 @@ def test_extract_provider_preflight_defers_without_llm_or_retry_budget(
         calls += 1
         raise AssertionError("LLM must not run while provider admission is closed")
 
-    monkeypatch.setattr(
-        "afair.agents.extraction_retry.provider_in_cooldown", lambda: True
-    )
+    monkeypatch.setattr("afair.agents.extraction_retry.provider_in_cooldown", lambda: True)
     monkeypatch.setattr("afair.agents.extractor.call_tool", unexpected_call)
     from afair.substrate import write_event
 
@@ -255,9 +251,7 @@ def test_extract_resource_pressure_race_is_non_budget_deferral(
 ) -> None:
     _patch_llm_raises(
         monkeypatch,
-        LLMRateLimit(
-            "alle Provider limitiert: resource-pressure: verfuegbarer RAM 3.3 GB"
-        ),
+        LLMRateLimit("alle Provider limitiert: resource-pressure: verfuegbarer RAM 3.3 GB"),
     )
     from afair.substrate import write_event
 

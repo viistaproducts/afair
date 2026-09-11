@@ -34,8 +34,9 @@ def _mk_entity(db: sqlite3.Connection, eid: str, name: str, src: str) -> None:
     )
 
 
-def _mention(db: sqlite3.Connection, mid: str, eid: str, event_id: str,
-             event_hash: str, surface: str) -> None:
+def _mention(
+    db: sqlite3.Connection, mid: str, eid: str, event_id: str, event_hash: str, surface: str
+) -> None:
     db.execute(
         """INSERT INTO entity_mentions (id, entity_id, event_id, event_hash,
            surface_form, canonicalized_at, canonicalized_by, match_method,
@@ -48,14 +49,25 @@ def _mention(db: sqlite3.Connection, mid: str, eid: str, event_id: str,
 @pytest.fixture
 def vault(tmp_path: Path):
     db = open_db(tmp_path)
-    ev1 = write_event(db, origin="user", kind="remember",
-                      payload={"content_type": "text", "text": "Alpha arbeitet mit Beta"})
-    ev2 = write_event(db, origin="user", kind="remember",
-                      payload={"content_type": "text", "text": "Beta gehoert zu Gamma"})
-    ev3 = write_event(db, origin="user", kind="remember",
-                      payload={"content_type": "text", "text": "Nur Alpha allein"})
-    for eid, name in (("en-a", "Alpha"), ("en-b", "Beta"), ("en-g", "Gamma"),
-                      ("en-x", "Delta")):
+    ev1 = write_event(
+        db,
+        origin="user",
+        kind="remember",
+        payload={"content_type": "text", "text": "Alpha arbeitet mit Beta"},
+    )
+    ev2 = write_event(
+        db,
+        origin="user",
+        kind="remember",
+        payload={"content_type": "text", "text": "Beta gehoert zu Gamma"},
+    )
+    ev3 = write_event(
+        db,
+        origin="user",
+        kind="remember",
+        payload={"content_type": "text", "text": "Nur Alpha allein"},
+    )
+    for eid, name in (("en-a", "Alpha"), ("en-b", "Beta"), ("en-g", "Gamma"), ("en-x", "Delta")):
         _mk_entity(db, eid, name, ev1.id)
     _mention(db, "m1", "en-a", ev1.id, ev1.content_hash, "Alpha")
     _mention(db, "m2", "en-b", ev1.id, ev1.content_hash, "Beta")
@@ -94,8 +106,7 @@ def test_chain_uses_hard_edges_without_sidecar(vault) -> None:
     single one-sided edge is deliberately NOT enough (abstention guard:
     a hub's unrelated edges must never fabricate a chain)."""
     tmp_path, db, ev1, ev2, _ev3 = vault
-    for eid, s, o, src in (("ed1", "en-a", "en-b", ev1.id),
-                           ("ed2", "en-g", "en-b", ev2.id)):
+    for eid, s, o, src in (("ed1", "en-a", "en-b", ev1.id), ("ed2", "en-g", "en-b", ev2.id)):
         db.execute(
             """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
                valid_from, discovered_at, discovered_by, source_event_id,
@@ -111,8 +122,7 @@ def test_chain_uses_hard_edges_without_sidecar(vault) -> None:
 
 def test_chain_respects_edge_invalidation_and_historical_as_of(vault) -> None:
     tmp_path, db, ev1, ev2, ev3 = vault
-    for eid, s, o, src in (("ed1", "en-a", "en-b", ev1.id),
-                           ("ed2", "en-g", "en-b", ev2.id)):
+    for eid, s, o, src in (("ed1", "en-a", "en-b", ev1.id), ("ed2", "en-g", "en-b", ev2.id)):
         db.execute(
             """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
                valid_from, discovered_at, discovered_by, source_event_id,
@@ -133,15 +143,15 @@ def test_chain_respects_edge_invalidation_and_historical_as_of(vault) -> None:
     assert events_via_chain(db, tmp_path, "Alpha Gamma") == []
     # ``as_of`` is a world-time lens. Knowledge-time invalidations remain
     # authoritative and must never resurrect a retired relation.
-    assert events_via_chain(
-        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
-    ) == []
+    assert events_via_chain(db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00") == []
 
 
 def test_chain_as_of_excludes_future_world_time_edges(vault) -> None:
     tmp_path, db, ev1, ev2, _ev3 = vault
-    for eid, s, o, src in (("future1", "en-a", "en-b", ev1.id),
-                           ("future2", "en-g", "en-b", ev2.id)):
+    for eid, s, o, src in (
+        ("future1", "en-a", "en-b", ev1.id),
+        ("future2", "en-g", "en-b", ev2.id),
+    ):
         db.execute(
             """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
                valid_from, discovered_at, discovered_by, source_event_id,
@@ -152,16 +162,13 @@ def test_chain_as_of_excludes_future_world_time_edges(vault) -> None:
         )
     db.commit()
 
-    assert events_via_chain(
-        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
-    ) == []
+    assert events_via_chain(db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00") == []
 
 
 def test_chain_as_of_uses_world_valid_edge_learned_later(vault) -> None:
     """Discovery time must not turn the world-time lens into a knowledge lens."""
     tmp_path, db, ev1, ev2, _ev3 = vault
-    for eid, s, o, src in (("later1", "en-a", "en-b", ev1.id),
-                           ("later2", "en-g", "en-b", ev2.id)):
+    for eid, s, o, src in (("later1", "en-a", "en-b", ev1.id), ("later2", "en-g", "en-b", ev2.id)):
         db.execute(
             """INSERT INTO entity_edges (id, subject_id, predicate, object_id,
                valid_from, discovered_at, discovered_by, source_event_id,
@@ -172,9 +179,7 @@ def test_chain_as_of_uses_world_valid_edge_learned_later(vault) -> None:
         )
     db.commit()
 
-    historical = events_via_chain(
-        db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00"
-    )
+    historical = events_via_chain(db, tmp_path, "Alpha Gamma", as_of="2026-08-05T00:00:00+00:00")
     assert {event.id for event in historical} >= {ev1.id, ev2.id}
 
 
@@ -217,6 +222,8 @@ def test_kill_switch(vault, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_prose_query_is_noop(vault) -> None:
     tmp_path, db, *_ = vault
-    q = "was haben wir eigentlich damals in dem langen gespraech ueber die " \
+    q = (
+        "was haben wir eigentlich damals in dem langen gespraech ueber die "
         "zukunft des projekts im detail besprochen und entschieden"
+    )
     assert events_via_chain(db, tmp_path, q) == []

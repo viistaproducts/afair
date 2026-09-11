@@ -1939,8 +1939,7 @@ def _partition_chain_evidence(
             continue
         try:
             clock_decays = record.temporal_class == "one_off" or (
-                record.temporal_class == "periodic"
-                and next_occurrence(record, moment) is None
+                record.temporal_class == "periodic" and next_occurrence(record, moment) is None
             )
             if clock_decays and temporal_relevance(record, moment) < 1.0:
                 continue
@@ -2223,26 +2222,21 @@ def recall(
         # single-concept and prose queries; fails soft; kill switch
         # AFAIR_CHAIN_RECALL=0. Gate that motivated it: multihop both@8
         # 5% baseline — query-term expansion alone reached only 10%.
-        chain_hits = events_via_chain(
-            db, ctx.vault_dir, query, as_of=normalized_as_of
-        )
+        chain_hits = events_via_chain(db, ctx.vault_dir, query, as_of=normalized_as_of)
         # No query may reserve or hoist evidence whose source event the
         # operator has superseded. ``as_of`` is only a world-time lens;
         # knowledge-time invalidations remain authoritative in every view.
         if chain_hits:
             chain_invalidations = _attach_invalidations(chain_hits, db)
             chain_hits = [
-                event for event in chain_hits
-                if event.content_hash not in chain_invalidations
+                event for event in chain_hits if event.content_hash not in chain_invalidations
             ]
         # Evidence and priority are separate roles. Live evidence may receive
         # the established four-slot reservation/hoist. Fulfilled commitments
         # remain historical evidence with a two-slot budget and an explicit
         # closure overlay; superseded/expired/malformed evidence gets no chain
         # ranking influence at any depth (deep can still find it directly).
-        active_chain_hits, all_historical_chain_hits = _partition_chain_evidence(
-            chain_hits, db
-        )
+        active_chain_hits, all_historical_chain_hits = _partition_chain_evidence(chain_hits, db)
         all_historical_ids = {event.id for event in all_historical_chain_hits}
         historical_chain_hits = all_historical_chain_hits[:HISTORICAL_CHAIN_EVIDENCE_LIMIT]
         active_ids = {event.id for event in active_chain_hits}
@@ -2253,11 +2247,7 @@ def recall(
             for event in _events_via_entity_match(db, query, limit=arm_fetch_n)
             if event.id not in all_historical_ids
         ][:fetch_n]
-        rrf_chain_hits = [
-            event
-            for event in chain_hits
-            if event.id in active_ids
-        ]
+        rrf_chain_hits = [event for event in chain_hits if event.id in active_ids]
 
         if depth == "shallow" or not ctx.semantic_recall_enabled:
             fts_hits = [
@@ -2307,9 +2297,7 @@ def recall(
         if rrf_chain_hits:
             events = rrf_merge(events, rrf_chain_hits, limit=fetch_n)
         if active_chain_hits:
-            events = _reserve_chain_candidates(
-                events, active_chain_hits, limit=fetch_n
-            )
+            events = _reserve_chain_candidates(events, active_chain_hits, limit=fetch_n)
 
         # depth="deep" — follow the entity graph out from what the direct arms
         # found. Placed after BOTH branches so a deep recall still expands when
@@ -2444,9 +2432,7 @@ def recall(
             invalidations,
             conflicts,
             overlay,
-            historical_evidence_hashes={
-                event.content_hash for event in historical_chain_hits
-            },
+            historical_evidence_hashes={event.content_hash for event in historical_chain_hits},
         ),
         pending_corrections=pending,
         pending_corrections_count=pending_count,

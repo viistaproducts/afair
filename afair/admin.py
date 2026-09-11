@@ -230,9 +230,7 @@ def reprocess_failed_extractions(
         # emit a false ``events_still_failing`` receipt.  Materialize only the
         # lightweight identifiers first so the read statement is fully closed
         # before the first mutation, without retaining event payloads in RAM.
-        event_refs = [
-            (event.id, event.content_hash) for event in iter_events(db, order="asc")
-        ]
+        event_refs = [(event.id, event.content_hash) for event in iter_events(db, order="asc")]
         for event_id, event_hash in event_refs:
             stats["events_total"] += 1
 
